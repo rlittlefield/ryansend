@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for ryansend
-FROM rust:1.92-bookworm AS builder
+FROM rust:1.92.0-bookworm AS builder
 
 WORKDIR /usr/src/app
 
@@ -8,7 +8,7 @@ WORKDIR /usr/src/app
 RUN cargo install --locked cargo-about --version 0.9.3 --features cli
 
 # Copy manifests and configuration
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY about.hbs ./
 COPY about.toml ./
 
