@@ -1,0 +1,7 @@
+# Pin a stable toolchain so source builds never use nightly.
+# curve25519-dalek 4.x compiles its AVX-512 IFMA backend only on nightly,
+# and that backend has a scalar multiplication bug (RUSTSEC-2026-0620).
+# Keep this in sync with the Dockerfile and .circleci/config.yml.
+[toolchain]
+channel = "1.92.0"
+components = ["clippy", "rustfmt"]
