@@ -93,7 +93,7 @@ jobs:
   test:
     executor:
       name: rust/default
-      tag: "1.92.0"
+      tag: "1.100.1"
     environment:
       CARGO_TERM_COLOR: always
     steps:
@@ -147,7 +147,7 @@ jobs:
   security-audit:
     executor:
       name: rust/default
-      tag: "1.92.0"
+      tag: "1.100.1"
     steps:
       - checkout
       - rust/install

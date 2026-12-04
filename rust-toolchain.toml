@@ -3,5 +3,5 @@
 # and that backend has a scalar multiplication bug (RUSTSEC-2026-0620).
 # Keep this in sync with the Dockerfile and .circleci/config.yml.
 [toolchain]
-channel = "1.92.0"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
