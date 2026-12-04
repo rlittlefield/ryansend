@@ -12,7 +12,7 @@ use axum::{
 use axum_extra::extract::{cookie::Cookie, CookieJar};
 use fast_glob::glob_match;
 use jiff::{SignedDuration, Timestamp};
-use log::{error, info};
+use log::{error, info, warn};
 
 use rusty_paseto::prelude::*;
 use serde::Deserialize;
@@ -1135,7 +1135,8 @@ async fn admin_setup_handler(
         info!("📧 Using email: {}", acme_email_for_cert);
         info!("🔑 Domain: {}", domain);
 
-        match crate::tls::request_letsencrypt_cert(
+        match crate::tls::obtain_certificate(
+            &config,
             &domain,
             challenge_store,
             false, // production
@@ -1144,8 +1145,27 @@ async fn admin_setup_handler(
         )
         .await
         {
-            Ok((cert_pem, key_pem, expiry)) => {
-                info!("✅ Certificate obtained successfully!");
+            Ok(crate::tls::CertOutcome::KeepExisting { reason }) => {
+                warn!("⚠️  Kept the current certificate: {}", reason);
+                return make_error_response(
+                    &config,
+                    format!(
+                        "No new certificate was installed: {}. Your current certificate is still valid and was kept.",
+                        reason
+                    ),
+                );
+            }
+            Ok(crate::tls::CertOutcome::Replace {
+                cert_pem,
+                key_pem,
+                expiry,
+                self_signed,
+            }) => {
+                if self_signed {
+                    warn!("⚠️  Let's Encrypt failed, using a self-signed certificate");
+                } else {
+                    info!("✅ Certificate obtained successfully!");
+                }
                 info!("📅 Certificate expires: {}", expiry);
 
                 // Set TLS port to 443 if not already configured
@@ -1181,6 +1201,11 @@ async fn admin_setup_handler(
                         });
 
                         // Return success page with restart message
+                        let saved_message = if self_signed {
+                            "⚠️ Let's Encrypt couldn't issue a certificate, so a self-signed certificate was saved. Browsers will show a warning. Check the logs, then try again."
+                        } else {
+                            "🔐 Let's Encrypt certificate has been saved to config."
+                        };
                         let html = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -1229,16 +1254,25 @@ async fn admin_setup_handler(
 <body>
     <div class="message">
         <div class="success-icon">✅</div>
-        <h2>Certificate Obtained Successfully!</h2>
+        <h2>{heading}</h2>
         <div class="spinner"></div>
-        <p>🔐 Let's Encrypt certificate has been saved to config.</p>
+        <p>{saved_message}</p>
         <p>🔄 Server is restarting to activate TLS on the HTTPS port...</p>
         <p style="font-size: 0.875rem; color: #6c757d; margin-top: 1.5rem;">
             You will be redirected to the setup page in a moment.
         </p>
     </div>
 </body>
-</html>"#;
+</html>"#
+                            .replace("{saved_message}", saved_message)
+                            .replace(
+                                "{heading}",
+                                if self_signed {
+                                    "Saved a Self-Signed Certificate"
+                                } else {
+                                    "Certificate Obtained Successfully!"
+                                },
+                            );
                         return Response::builder()
                             .status(StatusCode::OK)
                             .header("content-type", "text/html")

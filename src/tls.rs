@@ -7,7 +7,8 @@ use instant_acme::{
 use log::{debug, error, info, warn};
 
 use rustls::{
-    pki_types::{CertificateDer, PrivateKeyDer},
+    client::danger::ServerCertVerifier,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
     ServerConfig,
 };
 use rustls_pki_types::pem::PemObject;
@@ -215,6 +216,201 @@ pub async fn save_cert_to_config(
     Ok(())
 }
 
+/// A certificate chain and private key as PEM, with the expiry we track for renewal
+pub type IssuedCert = (String, String, jiff::Timestamp);
+
+/// What to do with the TLS certificate after asking Let's Encrypt for a new one
+#[derive(Debug)]
+pub enum CertOutcome {
+    /// Use this certificate in place of the current one. self_signed is true when Let's Encrypt
+    /// failed and there was no valid certificate to keep.
+    Replace {
+        cert_pem: String,
+        key_pem: String,
+        expiry: jiff::Timestamp,
+        self_signed: bool,
+    },
+    /// Keep the current certificate, which is still valid. reason says why nothing replaced it.
+    KeepExisting { reason: String },
+}
+
+/// Checks certificates the way TLS clients will: against this system's trusted roots
+pub fn system_cert_verifier() -> Result<Arc<dyn ServerCertVerifier>> {
+    let verifier = rustls_platform_verifier::Verifier::new(Arc::new(crypto_provider()))
+        .map_err(|e| anyhow!("Failed to load the system's trusted roots: {}", e))?;
+    Ok(Arc::new(verifier))
+}
+
+/// A certificate is valid when clients would accept it for domain right now: it chains to a
+/// trusted root, names the domain, hasn't expired, and the private key matches it.
+pub fn certificate_is_valid(
+    tls: &TlsCertificate,
+    domain: &str,
+    verifier: &dyn ServerCertVerifier,
+) -> std::result::Result<(), String> {
+    let (end_entity, intermediates) = tls
+        .cert_chain
+        .split_first()
+        .ok_or("the certificate chain is empty")?;
+    let server_name = ServerName::try_from(domain.to_string())
+        .map_err(|e| format!("{} is not a valid server name: {}", domain, e))?;
+    verifier
+        .verify_server_cert(
+            end_entity,
+            intermediates,
+            &server_name,
+            &[],
+            UnixTime::now(),
+        )
+        .map_err(|e| format!("clients would reject it: {}", e))?;
+    TlsCertificate {
+        cert_chain: tls.cert_chain.clone(),
+        private_key: tls.private_key.clone_key(),
+    }
+    .into_server_config()
+    .map_err(|e| format!("the private key doesn't fit it: {}", e))?;
+    Ok(())
+}
+
+/// Whether the certificate the server uses now (Let's Encrypt or from files) is valid
+async fn active_certificate_is_valid(
+    config: &Config,
+    domain: &str,
+    verifier: Option<&dyn ServerCertVerifier>,
+) -> std::result::Result<(), String> {
+    let tls = load_cert_from_config(config)
+        .await
+        .map_err(|e| format!("the current certificate can't be loaded: {}", e))?
+        .ok_or("there is no current certificate")?;
+    match verifier {
+        Some(verifier) => certificate_is_valid(&tls, domain, verifier),
+        // Without trusted roots we can't tell, so treat it as valid and never drop it
+        None => Ok(()),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum CertDecision {
+    UseIssued,
+    Keep(String),
+    SelfSigned(String),
+}
+
+/// The rule: a valid current certificate is only replaced by a new certificate that is valid too.
+/// With no valid current certificate, use whatever Let's Encrypt issued, else a self-signed one.
+fn decide_certificate(
+    existing: std::result::Result<(), String>,
+    attempt: &Result<IssuedCert>,
+    new_is_valid: impl FnOnce(&IssuedCert) -> std::result::Result<(), String>,
+) -> CertDecision {
+    match (existing, attempt) {
+        (Ok(()), Ok(issued)) => match new_is_valid(issued) {
+            Ok(()) => CertDecision::UseIssued,
+            Err(reason) => {
+                CertDecision::Keep(format!("the new certificate isn't valid: {}", reason))
+            }
+        },
+        (Ok(()), Err(e)) => CertDecision::Keep(format!("Let's Encrypt failed: {}", e)),
+        (Err(_), Ok(_)) => CertDecision::UseIssued,
+        (Err(current), Err(e)) => {
+            CertDecision::SelfSigned(format!("Let's Encrypt failed ({}) and {}", e, current))
+        }
+    }
+}
+
+/// Ask Let's Encrypt for a certificate and decide whether it replaces the current one.
+/// Never trades a valid certificate for an invalid or self-signed one.
+pub async fn obtain_certificate(
+    config: &Config,
+    domain: &str,
+    challenge_store: ChallengeStore,
+    use_staging: bool,
+    contact_email: &str,
+    acme_account_file: &str,
+) -> Result<CertOutcome> {
+    let verifier = match system_cert_verifier() {
+        Ok(v) => Some(v),
+        Err(e) => {
+            warn!(
+                "⚠️  {}. Certificates can't be checked, so a current one is always kept",
+                e
+            );
+            None
+        }
+    };
+    obtain_certificate_with(
+        config,
+        domain,
+        challenge_store,
+        use_staging,
+        contact_email,
+        acme_account_file,
+        verifier.as_deref(),
+    )
+    .await
+}
+
+async fn obtain_certificate_with(
+    config: &Config,
+    domain: &str,
+    challenge_store: ChallengeStore,
+    use_staging: bool,
+    contact_email: &str,
+    acme_account_file: &str,
+    verifier: Option<&dyn ServerCertVerifier>,
+) -> Result<CertOutcome> {
+    let existing = active_certificate_is_valid(config, domain, verifier).await;
+    match &existing {
+        Ok(()) => {
+            info!("🔒 The current certificate is valid, and is kept unless the new one is too")
+        }
+        Err(reason) => info!("No valid current certificate: {}", reason),
+    }
+
+    let attempt = request_letsencrypt_cert(
+        domain,
+        challenge_store,
+        use_staging,
+        contact_email,
+        acme_account_file,
+    )
+    .await;
+
+    let decision = decide_certificate(existing, &attempt, |(cert_pem, key_pem, _)| {
+        let verifier = verifier.ok_or("this system's trusted roots couldn't be loaded")?;
+        let tls = parse_cert_and_key(cert_pem, key_pem).map_err(|e| e.to_string())?;
+        certificate_is_valid(&tls, domain, verifier)
+    });
+
+    match decision {
+        CertDecision::UseIssued => {
+            let (cert_pem, key_pem, expiry) = attempt?;
+            Ok(CertOutcome::Replace {
+                cert_pem,
+                key_pem,
+                expiry,
+                self_signed: false,
+            })
+        }
+        CertDecision::Keep(reason) => {
+            warn!("⚠️  Keeping the current certificate: {}", reason);
+            Ok(CertOutcome::KeepExisting { reason })
+        }
+        CertDecision::SelfSigned(reason) => {
+            warn!("⚠️  Falling back to a self-signed certificate: {}", reason);
+            info!("📝 Self-signed certificates are only for development/testing");
+            let (cert_pem, key_pem) = generate_self_signed_cert(domain)?;
+            let expiry = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(365 * 24);
+            Ok(CertOutcome::Replace {
+                cert_pem,
+                key_pem,
+                expiry,
+                self_signed: true,
+            })
+        }
+    }
+}
+
 /// Load or create an ACME account
 async fn get_or_create_account(
     acme_account_file: &str,
@@ -315,11 +511,10 @@ pub async fn request_letsencrypt_cert(
     // Validate domain (no localhost or local TLDs for real certificates)
     if !use_staging && (domain.contains("localhost") || domain.ends_with(".local")) {
         warn!("⚠️  Cannot request production certificate for localhost/local domain");
-        warn!("⚠️  Falling back to self-signed certificate");
-        info!("📝 Self-signed certificates are only for development/testing");
-        let (cert_pem, key_pem) = generate_self_signed_cert(domain)?;
-        let expiry = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(365 * 24);
-        return Ok((cert_pem, key_pem, expiry));
+        return Err(anyhow!(
+            "Let's Encrypt can't issue a certificate for localhost or .local domain {}",
+            domain
+        ));
     }
 
     // Step 1: Get or create ACME account
@@ -332,10 +527,7 @@ pub async fn request_letsencrypt_cert(
         }
         Err(e) => {
             error!("❌ Failed to get/create ACME account: {}", e);
-            warn!("⚠️  Falling back to self-signed certificate");
-            let (cert_pem, key_pem) = generate_self_signed_cert(domain)?;
-            let expiry = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(365 * 24);
-            return Ok((cert_pem, key_pem, expiry));
+            return Err(anyhow!("Failed to get or create ACME account: {}", e));
         }
     };
 
@@ -491,10 +683,12 @@ pub async fn certificate_renewal_task(mut config: Config, challenge_store: Chall
                 // Ensure data directory exists
                 if let Err(e) = tokio::fs::create_dir_all("data").await {
                     error!("Failed to create data directory: {}", e);
+                    interval.tick().await;
                     continue;
                 }
 
-                match request_letsencrypt_cert(
+                match obtain_certificate(
+                    &config,
                     &domain,
                     challenge_store.clone(),
                     use_staging,
@@ -503,7 +697,16 @@ pub async fn certificate_renewal_task(mut config: Config, challenge_store: Chall
                 )
                 .await
                 {
-                    Ok((cert_pem, key_pem, expiry)) => {
+                    Ok(CertOutcome::KeepExisting { reason }) => {
+                        warn!("Certificate not renewed: {}", reason);
+                        warn!("Will retry on next check");
+                    }
+                    Ok(CertOutcome::Replace {
+                        cert_pem,
+                        key_pem,
+                        expiry,
+                        ..
+                    }) => {
                         match save_cert_to_config(&mut config, &cert_pem, &key_pem, expiry).await {
                             Ok(()) => {
                                 info!("Certificate renewed successfully");
@@ -748,34 +951,189 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_letsencrypt_fallback_for_localhost() {
+    async fn test_letsencrypt_refuses_localhost_without_self_signed_fallback() {
         let challenge_store: ChallengeStore = Arc::new(Mutex::new(HashMap::new()));
-        let domain = "localhost";
-        let contact_email = "test@example.com";
-        let acme_account_file = "/tmp/acme_test_account.json";
-
-        // Test that localhost falls back to self-signed cert even in production mode
+        // Production mode can't issue for localhost, and must say so rather than
+        // quietly returning a self-signed certificate
         let result = request_letsencrypt_cert(
-            domain,
+            "localhost",
             challenge_store,
-            false, // production mode
-            contact_email,
-            acme_account_file,
+            false,
+            "test@example.com",
+            "/tmp/acme_test_account.json",
         )
         .await;
+        assert!(result.is_err());
+    }
 
-        assert!(result.is_ok());
-        let (cert_pem, key_pem, expiry) = result.unwrap();
+    // A private CA standing in for Let's Encrypt, and a verifier that trusts only it
+    struct TestCa {
+        issuer: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
+        verifier: Arc<dyn ServerCertVerifier>,
+    }
 
-        // Verify we got valid PEM data
-        assert!(cert_pem.starts_with("-----BEGIN CERTIFICATE-----"));
-        assert!(key_pem.starts_with("-----BEGIN PRIVATE KEY-----"));
+    fn test_ca() -> TestCa {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "ryansend test CA");
+        let issuer =
+            rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
+                .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(issuer.der().clone()).unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(crypto_provider()),
+        )
+        .build()
+        .unwrap();
+        TestCa { issuer, verifier }
+    }
 
-        // Verify expiry is in the future
-        assert!(expiry > jiff::Timestamp::now());
+    /// A leaf for domain signed by the CA, as (cert PEM, key PEM)
+    fn ca_signed_cert(ca: &TestCa, domain: &str, expired: bool) -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        if expired {
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        }
+        let cert = params.signed_by(&key, &ca.issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
 
-        // Verify we can parse the certificate
-        let tls_cert = parse_cert_and_key(&cert_pem, &key_pem);
-        assert!(tls_cert.is_ok());
+    fn validity(
+        ca: &TestCa,
+        cert_pem: &str,
+        key_pem: &str,
+        domain: &str,
+    ) -> std::result::Result<(), String> {
+        let tls = parse_cert_and_key(cert_pem, key_pem).unwrap();
+        certificate_is_valid(&tls, domain, ca.verifier.as_ref())
+    }
+
+    #[test]
+    fn test_certificate_is_valid_accepts_a_trusted_current_cert() {
+        let ca = test_ca();
+        let (cert, key) = ca_signed_cert(&ca, "files.example.com", false);
+        assert_eq!(validity(&ca, &cert, &key, "files.example.com"), Ok(()));
+    }
+
+    #[test]
+    fn test_certificate_is_valid_rejects_bad_certs() {
+        let ca = test_ca();
+        let domain = "files.example.com";
+
+        let (self_signed, self_signed_key) = generate_self_signed_cert(domain).unwrap();
+        assert!(validity(&ca, &self_signed, &self_signed_key, domain).is_err());
+
+        let (other, other_key) = ca_signed_cert(&ca, "other.example.com", false);
+        assert!(validity(&ca, &other, &other_key, domain).is_err());
+
+        let (expired, expired_key) = ca_signed_cert(&ca, domain, true);
+        assert!(validity(&ca, &expired, &expired_key, domain).is_err());
+
+        let (cert, _) = ca_signed_cert(&ca, domain, false);
+        let wrong_key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        assert!(validity(&ca, &cert, &wrong_key, domain).is_err());
+    }
+
+    #[test]
+    fn test_decide_certificate_never_drops_a_valid_cert() {
+        let issued =
+            || -> Result<IssuedCert> { Ok(("cert".into(), "key".into(), jiff::Timestamp::now())) };
+        let failed = || -> Result<IssuedCert> { Err(anyhow!("ACME failed")) };
+        let valid = |_: &IssuedCert| Ok(());
+        let invalid = |_: &IssuedCert| Err("untrusted".to_string());
+        let current_valid = || Ok(());
+        let no_current = || Err("there is no current certificate".to_string());
+
+        // A valid current certificate is only replaced by a valid new one
+        assert_eq!(
+            decide_certificate(current_valid(), &issued(), valid),
+            CertDecision::UseIssued
+        );
+        assert!(matches!(
+            decide_certificate(current_valid(), &issued(), invalid),
+            CertDecision::Keep(_)
+        ));
+        assert!(matches!(
+            decide_certificate(current_valid(), &failed(), valid),
+            CertDecision::Keep(_)
+        ));
+
+        // With nothing valid to keep, use what was issued, else fall back to self-signed
+        assert_eq!(
+            decide_certificate(no_current(), &issued(), invalid),
+            CertDecision::UseIssued
+        );
+        assert!(matches!(
+            decide_certificate(no_current(), &failed(), valid),
+            CertDecision::SelfSigned(_)
+        ));
+    }
+
+    fn le_config_with_cert(cert_pem: &str, key_pem: &str) -> Config {
+        let mut config = le_config_with_key(key_pem);
+        config.lets_encrypt.as_mut().unwrap().cert =
+            Some(general_purpose::STANDARD.encode(cert_pem));
+        config
+    }
+
+    #[tokio::test]
+    async fn test_obtain_certificate_keeps_valid_cert_when_letsencrypt_fails() {
+        let ca = test_ca();
+        // Production mode refuses localhost before any network call, so the request fails
+        let (cert, key) = ca_signed_cert(&ca, "localhost", false);
+        let config = le_config_with_cert(&cert, &key);
+
+        let outcome = obtain_certificate_with(
+            &config,
+            "localhost",
+            Arc::new(Mutex::new(HashMap::new())),
+            false,
+            "test@example.com",
+            "/tmp/acme_test_account.json",
+            Some(ca.verifier.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, CertOutcome::KeepExisting { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_obtain_certificate_self_signs_only_without_a_valid_cert() {
+        let ca = test_ca();
+        // The current certificate is expired, so there is nothing valid to keep
+        let (cert, key) = ca_signed_cert(&ca, "localhost", true);
+        let config = le_config_with_cert(&cert, &key);
+
+        let outcome = obtain_certificate_with(
+            &config,
+            "localhost",
+            Arc::new(Mutex::new(HashMap::new())),
+            false,
+            "test@example.com",
+            "/tmp/acme_test_account.json",
+            Some(ca.verifier.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CertOutcome::Replace {
+                    self_signed: true,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
     }
 }

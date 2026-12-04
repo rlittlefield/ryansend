@@ -2571,6 +2571,7 @@ dependencies = [
  "rpassword",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "rusty_paseto",
  "serde",
  "serde-saphyr",

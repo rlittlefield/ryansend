@@ -42,6 +42,8 @@ rustls-pki-types = { version = "1.13", features = ["std"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 # 0.8.6 generates P-384 certificate keys (P-256 before)
 instant-acme = { version = "0.8.6", features = ["hyper-rustls"] }
+# Checks certificates against the system's trusted roots before replacing one
+rustls-platform-verifier = "0.7"
 # 0.14.11 defaults to P-384 keys, used for the self-signed fallback
 rcgen = "0.14.11"
 base64 = "0.23"
