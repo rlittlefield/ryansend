@@ -1,5 +1,6 @@
 # When a push to main changes the version in Cargo.toml, tag it as vX.Y.Z.
-# The tag triggers CircleCI's docker-publish workflow.
+# The tag triggers CircleCI's docker-publish workflow, which publishes the
+# image as beta and waits for approval before moving latest.
 name: Tag release
 
 on:
@@ -41,5 +42,7 @@ jobs:
 
           git tag "$tag" "$GITHUB_SHA"
           git push origin "refs/tags/$tag"
-          gh release create "$tag" --title "$tag" --generate-notes --verify-tag
-          echo "Tagged $tag. CircleCI will publish the Docker images."
+          # A pre-release until CircleCI's promote-latest step is approved, the
+          # same as the Docker image, which ships as beta until then.
+          gh release create "$tag" --title "$tag" --generate-notes --verify-tag --prerelease
+          echo "Tagged $tag. CircleCI will publish the Docker images as beta."

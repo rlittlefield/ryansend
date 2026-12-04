@@ -88,6 +88,54 @@ commands:
             fi
       - save_audit_tools_cache
 
+  docker_login:
+    description: "Log in to Docker Hub"
+    steps:
+      - run:
+          name: Login to Docker Hub
+          command: echo "$DOCKER_TOKEN" | docker login -u "$DOCKER_USERNAME" --password-stdin
+
+  push_arch_image:
+    description: "Build and push the image for one architecture as VERSION-ARCH"
+    parameters:
+      arch:
+        type: string
+    steps:
+      - run:
+          name: Build and push << parameters.arch >> image
+          command: |
+            set -euo pipefail
+            TAG_NAME="$DOCKER_USERNAME/ryansend:$CARGO_VERSION-<< parameters.arch >>"
+            docker build \
+              --tag "$TAG_NAME" \
+              --label "org.opencontainers.image.title=ryansend" \
+              --label "org.opencontainers.image.description=A secure file sharing tool using PASETO tokens" \
+              --label "org.opencontainers.image.version=$CARGO_VERSION" \
+              --label "org.opencontainers.image.vendor=ryansend" \
+              --label "org.opencontainers.image.source=https://github.com/$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME" \
+              --label "org.opencontainers.image.revision=$CIRCLE_SHA1" \
+              --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              .
+            docker push "$TAG_NAME"
+            echo "Pushed $TAG_NAME"
+
+  # A channel tag (beta, latest) only ever moves forward, so a slow build of an
+  # older release can't overwrite a newer one.
+  require_newest_release:
+    description: "Stop unless this tag is the highest vX.Y.Z release"
+    steps:
+      - run:
+          name: Check this is the newest release
+          command: |
+            set -euo pipefail
+            git fetch --tags --force origin
+            NEWEST=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+            if [ "$NEWEST" != "$CIRCLE_TAG" ]; then
+              echo "Refusing to move the channel tag: $CIRCLE_TAG is older than $NEWEST."
+              exit 1
+            fi
+            echo "$CIRCLE_TAG is the newest release."
+
 # Define jobs
 jobs:
   test:
@@ -168,6 +216,9 @@ jobs:
 
       - save_audit_db_cache
 
+  # Release images: every version tag publishes X.Y.Z and moves the beta tag.
+  # latest only moves when promote-latest is approved, and it points at the
+  # exact image that beta tested, without a rebuild.
   build-amd64-docker:
     docker:
       - image: cimg/base:current
@@ -177,80 +228,9 @@ jobs:
       - setup_remote_docker:
           docker_layer_caching: true
       - extract_version
-
-      - run:
-          name: Extract tag version (if triggered by tag)
-          command: |
-            if [[ "$CIRCLE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              TAG_VERSION=${CIRCLE_TAG#v}
-              echo "export TAG_VERSION=$TAG_VERSION" >> $BASH_ENV
-              echo "Tag version: $TAG_VERSION"
-            fi
-
-      - run:
-          name: Verify version consistency
-          command: |
-            if [ ! -z "$TAG_VERSION" ]; then
-              if [ "$CARGO_VERSION" != "$TAG_VERSION" ]; then
-                echo "ERROR: Cargo.toml version ($CARGO_VERSION) does not match tag version ($TAG_VERSION)"
-                exit 1
-              fi
-              echo "✅ Version consistency verified: $CARGO_VERSION"
-            fi
-
-      - run:
-          name: Login to Docker Hub
-          command: |
-            echo $DOCKER_TOKEN | docker login -u $DOCKER_USERNAME --password-stdin
-
-      - run:
-          name: Build and push AMD64 Docker image
-          command: |
-            # Always tag with Cargo.toml version
-            TAG_NAME="$DOCKER_USERNAME/ryansend:$CARGO_VERSION-amd64"
-
-            # Build AMD64 image
-            docker build \
-              --tag $TAG_NAME \
-              --label "org.opencontainers.image.title=ryansend" \
-              --label "org.opencontainers.image.description=A secure file sharing tool using PASETO tokens" \
-              --label "org.opencontainers.image.version=$CARGO_VERSION" \
-              --label "org.opencontainers.image.vendor=ryansend" \
-              --label "org.opencontainers.image.source=https://github.com/$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME" \
-              --label "org.opencontainers.image.revision=$CIRCLE_SHA1" \
-              --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              .
-
-            # Push AMD64 image
-            docker push $TAG_NAME
-
-            # Tag and push additional tags
-            if [ "$CIRCLE_BRANCH" = "main" ] || [ -n "$CIRCLE_TAG" ]; then
-              docker tag $TAG_NAME $DOCKER_USERNAME/ryansend:latest-amd64
-              docker push $DOCKER_USERNAME/ryansend:latest-amd64
-            fi
-
-            if [ ! -z "$CIRCLE_TAG" ]; then
-              TAG_WITHOUT_V=${CIRCLE_TAG#v}
-              docker tag $TAG_NAME $DOCKER_USERNAME/ryansend:$TAG_WITHOUT_V-amd64
-              docker push $DOCKER_USERNAME/ryansend:$TAG_WITHOUT_V-amd64
-            fi
-
-            if [ -z "$CIRCLE_TAG" ] && [ ! -z "$CIRCLE_BRANCH" ]; then
-              SAFE_BRANCH=$(echo "$CIRCLE_BRANCH" | sed 's/\//-/g')
-              docker tag $TAG_NAME $DOCKER_USERNAME/ryansend:$SAFE_BRANCH-amd64
-              docker push $DOCKER_USERNAME/ryansend:$SAFE_BRANCH-amd64
-            fi
-
-      - run:
-          name: Generate AMD64 summary
-          command: |
-            echo "## 🚀 AMD64 Docker Image Published Successfully"
-            echo ""
-            echo "**Version:** $CARGO_VERSION"
-            echo "**Git SHA:** $CIRCLE_SHA1"
-            echo "**Platform:** linux/amd64"
-            echo "**Runner:** x86_64 (large)"
+      - docker_login
+      - push_arch_image:
+          arch: amd64
 
   build-arm64-docker:
     machine:
@@ -259,80 +239,9 @@ jobs:
     steps:
       - checkout
       - extract_version
-
-      - run:
-          name: Extract tag version (if triggered by tag)
-          command: |
-            if [[ "$CIRCLE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              TAG_VERSION=${CIRCLE_TAG#v}
-              echo "export TAG_VERSION=$TAG_VERSION" >> $BASH_ENV
-              echo "Tag version: $TAG_VERSION"
-            fi
-
-      - run:
-          name: Verify version consistency
-          command: |
-            if [ ! -z "$TAG_VERSION" ]; then
-              if [ "$CARGO_VERSION" != "$TAG_VERSION" ]; then
-                echo "ERROR: Cargo.toml version ($CARGO_VERSION) does not match tag version ($TAG_VERSION)"
-                exit 1
-              fi
-              echo "✅ Version consistency verified: $CARGO_VERSION"
-            fi
-
-      - run:
-          name: Login to Docker Hub
-          command: |
-            echo $DOCKER_TOKEN | docker login -u $DOCKER_USERNAME --password-stdin
-
-      - run:
-          name: Build and push ARM64 Docker image
-          command: |
-            # Always tag with Cargo.toml version
-            TAG_NAME="$DOCKER_USERNAME/ryansend:$CARGO_VERSION-arm64"
-
-            # Build ARM64 image (native build on ARM64 machine)
-            docker build \
-              --tag $TAG_NAME \
-              --label "org.opencontainers.image.title=ryansend" \
-              --label "org.opencontainers.image.description=A secure file sharing tool using PASETO tokens" \
-              --label "org.opencontainers.image.version=$CARGO_VERSION" \
-              --label "org.opencontainers.image.vendor=ryansend" \
-              --label "org.opencontainers.image.source=https://github.com/$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME" \
-              --label "org.opencontainers.image.revision=$CIRCLE_SHA1" \
-              --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              .
-
-            # Push ARM64 image
-            docker push $TAG_NAME
-
-            # Tag and push additional tags
-            if [ "$CIRCLE_BRANCH" = "main" ] || [ -n "$CIRCLE_TAG" ]; then
-              docker tag $TAG_NAME $DOCKER_USERNAME/ryansend:latest-arm64
-              docker push $DOCKER_USERNAME/ryansend:latest-arm64
-            fi
-
-            if [ ! -z "$CIRCLE_TAG" ]; then
-              TAG_WITHOUT_V=${CIRCLE_TAG#v}
-              docker tag $TAG_NAME $DOCKER_USERNAME/ryansend:$TAG_WITHOUT_V-arm64
-              docker push $DOCKER_USERNAME/ryansend:$TAG_WITHOUT_V-arm64
-            fi
-
-            if [ -z "$CIRCLE_TAG" ] && [ ! -z "$CIRCLE_BRANCH" ]; then
-              SAFE_BRANCH=$(echo "$CIRCLE_BRANCH" | sed 's/\//-/g')
-              docker tag $TAG_NAME $DOCKER_USERNAME/ryansend:$SAFE_BRANCH-arm64
-              docker push $DOCKER_USERNAME/ryansend:$SAFE_BRANCH-arm64
-            fi
-
-      - run:
-          name: Generate ARM64 summary
-          command: |
-            echo "## 🚀 ARM64 Docker Image Published Successfully"
-            echo ""
-            echo "**Version:** $CARGO_VERSION"
-            echo "**Git SHA:** $CIRCLE_SHA1"
-            echo "**Platform:** linux/arm64"
-            echo "**Runner:** arm64 (large)"
+      - docker_login
+      - push_arch_image:
+          arch: arm64
 
   # Publishing only happens for tags on commits already merged to main whose
   # Cargo.toml version matches the tag. Runs without the docker-hub-creds context.
@@ -358,96 +267,55 @@ jobs:
             fi
             echo "$CIRCLE_TAG is on main and matches Cargo.toml."
 
-  create-multiarch-manifest:
+  publish-beta:
     docker:
       - image: cimg/base:current
     resource_class: medium
     steps:
       - checkout
+      - setup_remote_docker
       - extract_version
-
+      - docker_login
       - run:
-          name: Extract tag version (if triggered by tag)
+          name: Create and push the X.Y.Z multi-arch manifest
           command: |
-            if [[ "$CIRCLE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              TAG_VERSION=${CIRCLE_TAG#v}
-              echo "export TAG_VERSION=$TAG_VERSION" >> $BASH_ENV
-              echo "Tag version: $TAG_VERSION"
-            fi
-
+            set -euo pipefail
+            REPO="$DOCKER_USERNAME/ryansend"
+            docker manifest create --amend "$REPO:$CARGO_VERSION" \
+              "$REPO:$CARGO_VERSION-amd64" \
+              "$REPO:$CARGO_VERSION-arm64"
+            docker manifest push "$REPO:$CARGO_VERSION"
+      - require_newest_release
       - run:
-          name: Login to Docker Hub
+          name: Point beta at X.Y.Z
           command: |
-            echo $DOCKER_TOKEN | docker login -u $DOCKER_USERNAME --password-stdin
-
-      - run:
-          name: Create and push multi-arch manifest
-          command: |
-            # Enable experimental CLI features for manifest commands
-            export DOCKER_CLI_EXPERIMENTAL=enabled
-
-            # Always create manifest for Cargo.toml version
-            docker manifest create --amend $DOCKER_USERNAME/ryansend:$CARGO_VERSION \
-              $DOCKER_USERNAME/ryansend:$CARGO_VERSION-amd64 \
-              $DOCKER_USERNAME/ryansend:$CARGO_VERSION-arm64
-            docker manifest push $DOCKER_USERNAME/ryansend:$CARGO_VERSION
-
-            # Create latest manifest if on main branch
-            if [ "$CIRCLE_BRANCH" = "main" ] || [ -n "$CIRCLE_TAG" ]; then
-              docker manifest create --amend $DOCKER_USERNAME/ryansend:latest \
-                $DOCKER_USERNAME/ryansend:latest-amd64 \
-                $DOCKER_USERNAME/ryansend:latest-arm64
-              docker manifest push $DOCKER_USERNAME/ryansend:latest
-            fi
-
-            # Create tag manifest if triggered by tag
-            if [ ! -z "$CIRCLE_TAG" ]; then
-              TAG_WITHOUT_V=${CIRCLE_TAG#v}
-              docker manifest create --amend $DOCKER_USERNAME/ryansend:$TAG_WITHOUT_V \
-                $DOCKER_USERNAME/ryansend:$TAG_WITHOUT_V-amd64 \
-                $DOCKER_USERNAME/ryansend:$TAG_WITHOUT_V-arm64
-              docker manifest push $DOCKER_USERNAME/ryansend:$TAG_WITHOUT_V
-            fi
-
-            # Create branch manifest for non-tag pushes (sanitized)
-            if [ -z "$CIRCLE_TAG" ] && [ ! -z "$CIRCLE_BRANCH" ]; then
-              SAFE_BRANCH=$(echo "$CIRCLE_BRANCH" | sed 's/\//-/g')
-              docker manifest create --amend $DOCKER_USERNAME/ryansend:$SAFE_BRANCH \
-                $DOCKER_USERNAME/ryansend:$SAFE_BRANCH-amd64 \
-                $DOCKER_USERNAME/ryansend:$SAFE_BRANCH-arm64
-              docker manifest push $DOCKER_USERNAME/ryansend:$SAFE_BRANCH
-            fi
-
-      - run:
-          name: Generate final summary
-          command: |
-            echo "## 🚀 Multi-Architecture Docker Images Published Successfully"
+            set -euo pipefail
+            REPO="$DOCKER_USERNAME/ryansend"
+            docker buildx imagetools create --tag "$REPO:beta" "$REPO:$CARGO_VERSION"
+            docker buildx imagetools inspect "$REPO:beta"
             echo ""
-            echo "**Version:** $CARGO_VERSION"
-            echo "**Git SHA:** $CIRCLE_SHA1"
-            echo "**Platforms:** linux/amd64, linux/arm64"
+            echo "beta is now $CARGO_VERSION. Test it, then approve hold-promote-latest to move latest."
+
+  promote-latest:
+    docker:
+      - image: cimg/base:current
+    resource_class: small
+    steps:
+      - checkout
+      - setup_remote_docker
+      - extract_version
+      - require_newest_release
+      - docker_login
+      - run:
+          name: Point latest at X.Y.Z
+          command: |
+            set -euo pipefail
+            REPO="$DOCKER_USERNAME/ryansend"
+            docker buildx imagetools create --tag "$REPO:latest" "$REPO:$CARGO_VERSION"
+            docker buildx imagetools inspect "$REPO:latest"
             echo ""
-            echo "**Published Images:**"
-            echo "- $DOCKER_USERNAME/ryansend:$CARGO_VERSION (multi-arch)"
-            if [ "$CIRCLE_BRANCH" = "main" ] || [ -n "$CIRCLE_TAG" ]; then
-              echo "- $DOCKER_USERNAME/ryansend:latest (multi-arch)"
-            fi
-            if [ ! -z "$CIRCLE_TAG" ]; then
-              TAG_WITHOUT_V=${CIRCLE_TAG#v}
-              echo "- $DOCKER_USERNAME/ryansend:$TAG_WITHOUT_V (multi-arch)"
-            fi
-            if [ -z "$CIRCLE_TAG" ] && [ ! -z "$CIRCLE_BRANCH" ]; then
-              SAFE_BRANCH=$(echo "$CIRCLE_BRANCH" | sed 's/\//-/g')
-              echo "- $DOCKER_USERNAME/ryansend:$SAFE_BRANCH (multi-arch)"
-            fi
-            echo ""
-            echo "**Pull Commands:**"
-            echo '```bash'
-            echo "docker pull $DOCKER_USERNAME/ryansend:$CARGO_VERSION"
-            if [ "$CIRCLE_BRANCH" = "main" ] || [ -n "$CIRCLE_TAG" ]; then
-              echo "docker pull $DOCKER_USERNAME/ryansend:latest"
-            fi
-            echo '```'
+            echo "latest is now $CARGO_VERSION."
+            echo "Mark the GitHub release as latest: gh release edit $CIRCLE_TAG --prerelease=false --latest"
 
 # Define workflows
 workflows:
@@ -487,7 +355,8 @@ workflows:
             tags:
               ignore: /.*/
 
-  # Docker publish workflow (runs on version tags)
+  # Release workflow (runs on version tags): build, publish beta, then wait for
+  # approval before moving latest.
   docker-publish:
     jobs:
       - verify-release-tag:
@@ -519,7 +388,7 @@ workflows:
             tags:
               only: /^v\d+\.\d+\.\d+$/
 
-      - create-multiarch-manifest:
+      - publish-beta:
           context:
             - docker-hub-creds
           requires:
@@ -531,47 +400,23 @@ workflows:
             tags:
               only: /^v\d+\.\d+\.\d+$/
 
-  # Manual workflow for development branches (comparison build)
-  manual-build:
-    jobs:
-      - hold-for-approval:
+      - hold-promote-latest:
           type: approval
+          requires:
+            - publish-beta
           filters:
             branches:
-              only:
-                - main
-                - develop
+              ignore: /.*/
+            tags:
+              only: /^v\d+\.\d+\.\d+$/
 
-      - build-amd64-docker:
+      - promote-latest:
           context:
             - docker-hub-creds
           requires:
-            - hold-for-approval
+            - hold-promote-latest
           filters:
             branches:
-              only:
-                - main
-                - develop
-
-      - build-arm64-docker:
-          context:
-            - docker-hub-creds
-          requires:
-            - hold-for-approval
-          filters:
-            branches:
-              only:
-                - main
-                - develop
-
-      - create-multiarch-manifest:
-          context:
-            - docker-hub-creds
-          requires:
-            - build-amd64-docker
-            - build-arm64-docker
-          filters:
-            branches:
-              only:
-                - main
-                - develop
+              ignore: /.*/
+            tags:
+              only: /^v\d+\.\d+\.\d+$/
