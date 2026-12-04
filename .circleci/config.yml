@@ -278,13 +278,15 @@ jobs:
       - docker_login
       - run:
           name: Create and push the X.Y.Z multi-arch manifest
+          # imagetools, not docker manifest: the arm64 machine's Docker pushes an
+          # image index with build attestations, which docker manifest create
+          # refuses ("is a manifest list").
           command: |
             set -euo pipefail
             REPO="$DOCKER_USERNAME/ryansend"
-            docker manifest create --amend "$REPO:$CARGO_VERSION" \
+            docker buildx imagetools create --tag "$REPO:$CARGO_VERSION" \
               "$REPO:$CARGO_VERSION-amd64" \
               "$REPO:$CARGO_VERSION-arm64"
-            docker manifest push "$REPO:$CARGO_VERSION"
       - require_newest_release
       - run:
           name: Point beta at X.Y.Z
