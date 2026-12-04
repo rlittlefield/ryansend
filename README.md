@@ -80,6 +80,12 @@ Unraid tailscale works great. You'll need to set up tailscale on your own using 
 
 There is a ryansend docker image hosted at dockerhub: https://hub.docker.com/r/ryanlittlefield/ryansend
 
+Image tags:
+
+- `latest`: the current stable release. Use this unless you want to help test.
+- `beta`: every new release lands here first, before `latest`. Use it to try releases early.
+- `X.Y.Z` (for example `1.12.2`): one exact release, which never changes. Use it to pin a version or to roll back.
+
 You can run the image as-is through docker manually, through docker-compose, k8s, or something like Unraid. The best way to get it working fast is to pass some env vars so you don't have to figure out how to modify the config.yaml:
 
 `RYANSEND_BASE_URL` controls the domain prefix for generated URLS (should include the port)
