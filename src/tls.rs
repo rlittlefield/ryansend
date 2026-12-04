@@ -40,6 +40,62 @@ impl TlsCertificate {
     }
 }
 
+/// Key exchange groups for every TLS connection, inbound and outbound, in order of preference.
+/// The X25519MLKEM768 hybrid comes first so connections stay confidential against a future
+/// quantum attacker whenever the peer supports it. The classical groups remain as a fallback for
+/// peers that don't, and TLS 1.3's signed handshake stops an attacker forcing that fallback.
+const KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] = &[
+    rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    rustls::crypto::aws_lc_rs::kx_group::X25519,
+    rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+    rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+];
+
+/// The crypto provider used process-wide: aws-lc-rs with [`KX_GROUPS`]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::CryptoProvider {
+        kx_groups: KX_GROUPS.to_vec(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
+}
+
+/// Install [`crypto_provider`] as the process default. reqwest, instant-acme (through
+/// hyper-rustls) and our TLS server all build their configs from it. Call before any TLS use.
+pub fn install_crypto_provider() {
+    if crypto_provider().install_default().is_err() {
+        warn!(
+            "A rustls crypto provider was already installed, post-quantum preference not applied"
+        );
+    }
+}
+
+/// Signature algorithm for certificate keys. NSA's December 2026 advisory excludes P-256.
+/// instant-acme 0.8.6 and rcgen 0.14.11 generate P-384 keys, and this is what we check
+/// stored keys against.
+const CERT_KEY_ALG: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P384_SHA384;
+
+/// Whether the stored Let's Encrypt key is an older type (P-256) and should be replaced now
+/// rather than at the next scheduled renewal
+pub fn stored_key_needs_upgrade(config: &Config) -> bool {
+    if !config.use_letsencrypt_cert {
+        return false;
+    }
+    let Some(key_b64) = config.lets_encrypt.as_ref().and_then(|le| le.key.as_ref()) else {
+        return false;
+    };
+    let Some(key_pem) = general_purpose::STANDARD
+        .decode(key_b64)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    else {
+        return false;
+    };
+    match rcgen::KeyPair::from_pem(&key_pem) {
+        Ok(key) => !key.is_compatible(CERT_KEY_ALG),
+        Err(_) => false,
+    }
+}
+
 /// Generate a self-signed certificate for testing/development
 pub fn generate_self_signed_cert(domain: &str) -> Result<(String, String)> {
     // Use the simple generation function from rcgen 0.14
@@ -356,7 +412,7 @@ pub async fn request_letsencrypt_cert(
 
     info!("✅ Order is ready!");
 
-    // Step 6: Finalize the order (this generates the private key and CSR)
+    // Step 6: Finalize the order (instant-acme generates a P-384 private key and the CSR)
     info!("───────────────────────────────────────────────────────────────");
     info!("Step 6/8: Generating CSR and finalizing order...");
     let private_key_pem = order.finalize().await?;
@@ -413,7 +469,11 @@ pub async fn certificate_renewal_task(mut config: Config, challenge_store: Chall
 
     loop {
         // Check certificate status (first iteration runs immediately, subsequent ones wait for interval)
-        if config.is_cert_renewal_needed() {
+        let key_upgrade = stored_key_needs_upgrade(&config);
+        if key_upgrade {
+            info!("Stored certificate key is not P-384, requesting a replacement");
+        }
+        if key_upgrade || config.is_cert_renewal_needed() {
             info!("Certificate renewal needed, initiating renewal process");
 
             if let Ok(domain) = config.get_domain() {
@@ -486,6 +546,75 @@ pub async fn certificate_renewal_task(mut config: Config, challenge_store: Chall
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_crypto_provider_prefers_hybrid_pq_kx() {
+        let provider = crypto_provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    /// Needs the internet: cargo test -- --ignored outbound_https_uses_hybrid_pq_kx
+    #[tokio::test]
+    #[ignore]
+    async fn outbound_https_uses_hybrid_pq_kx() {
+        install_crypto_provider();
+        // Cloudflare's research endpoint reports the key exchange group it negotiated
+        let trace = reqwest::Client::new()
+            .get("https://pq.cloudflareresearch.com/cdn-cgi/trace")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            trace.lines().any(|l| l == "kex=X25519MLKEM768"),
+            "unexpected trace: {trace}"
+        );
+    }
+
+    #[test]
+    fn test_self_signed_cert_is_p384() {
+        let (_, key_pem) = generate_self_signed_cert("test.example.com").unwrap();
+        let key = rcgen::KeyPair::from_pem(&key_pem).unwrap();
+        assert!(key.is_compatible(CERT_KEY_ALG));
+    }
+
+    fn le_config_with_key(key_pem: &str) -> Config {
+        Config {
+            base_url: "https://example.com".to_string(),
+            port: 3000,
+            secret_key: "test-key".to_string(),
+            admin: None,
+            remove_kofi: false,
+            tls_port: Some(443),
+            cert_path: None,
+            cert_key_path: None,
+            use_letsencrypt_cert: true,
+            lets_encrypt: Some(crate::config::LetsEncryptConfig {
+                cert: None,
+                key: Some(general_purpose::STANDARD.encode(key_pem)),
+                expiry: None,
+                acme_email: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_stored_key_needs_upgrade() {
+        let p256 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        assert!(stored_key_needs_upgrade(&le_config_with_key(
+            &p256.serialize_pem()
+        )));
+
+        let p384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        assert!(!stored_key_needs_upgrade(&le_config_with_key(
+            &p384.serialize_pem()
+        )));
+    }
 
     #[test]
     fn test_generate_self_signed_cert() {

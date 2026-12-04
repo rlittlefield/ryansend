@@ -36,11 +36,14 @@ async-stream = "0.3"
 bytes = "1.11"
 reqwest = { version = "0.13", features = ["json", "stream", "query"] }
 # TLS and certificate management dependencies
-rustls = "0.23"
+# prefer-post-quantum puts the X25519MLKEM768 hybrid first for inbound and outbound TLS
+rustls = { version = "0.23.46", features = ["aws_lc_rs", "prefer-post-quantum"] }
 rustls-pki-types = { version = "1.13", features = ["std"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
-instant-acme = { version = "0.8", features = ["hyper-rustls"] }
-rcgen = "0.14.6"
+# 0.8.6 generates P-384 certificate keys (P-256 before)
+instant-acme = { version = "0.8.6", features = ["hyper-rustls"] }
+# 0.14.11 defaults to P-384 keys, used for the self-signed fallback
+rcgen = "0.14.11"
 base64 = "0.23"
 async_zip = { version = "0.0.19", default-features = false, features = ["tokio"] }
 
