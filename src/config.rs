@@ -1,7 +1,6 @@
 use anyhow::{anyhow, Result};
 use argon2::{Argon2, PasswordHasher};
 use rand::prelude::*;
-use rusty_paseto::prelude::*;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -281,9 +280,8 @@ pub async fn init_config(base_url: String, port: u16) -> Result<Option<String>> 
     let mut key_bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut key_bytes);
 
-    // Create PASETO key and convert to PASERK
-    let key = PasetoSymmetricKey::<V4, Local>::from(Key::from(key_bytes));
-    let paserk_string = key.to_paserk_string();
+    // Encode the PASETO key as PASERK
+    let paserk_string = crate::paserk::encode_local_key(&key_bytes);
 
     // Check if admin panel should be enabled by default
     let default_admin_enabled = std::env::var("RYANSEND_DEFAULT_ADMIN_PANEL")

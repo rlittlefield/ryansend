@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::config::Config;
+use crate::paserk::parse_local_key;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum TokenSource {
@@ -74,7 +75,7 @@ pub async fn generate_token_with_options(
     };
 
     // Parse PASERK key from config
-    let key = PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(&config.secret_key)
+    let key = parse_local_key(&config.secret_key)
         .map_err(|e| anyhow!("Invalid PASERK key in config: {}", e))?;
 
     // Build PASETO token with claims
@@ -186,8 +187,8 @@ pub async fn generate_url_with_options(
 
 pub async fn verify_token_and_get_claims(secret_key: &str, token: &str) -> Result<TokenClaims> {
     // Parse PASERK key from config
-    let key = PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(secret_key)
-        .map_err(|e| anyhow!("Invalid PASERK key in config: {}", e))?;
+    let key =
+        parse_local_key(secret_key).map_err(|e| anyhow!("Invalid PASERK key in config: {}", e))?;
 
     // Parse and validate PASETO token
     let parsed_token = PasetoParser::<V4, Local>::default().parse(token, &key)?;
@@ -231,8 +232,8 @@ pub async fn verify_token_and_get_claims(secret_key: &str, token: &str) -> Resul
 }
 
 pub async fn verify_admin_token(config: &Config, token: &str) -> Result<bool> {
-    let key = PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(&config.secret_key)
-        .map_err(|e| anyhow!("Invalid PASERK key: {}", e))?;
+    let key =
+        parse_local_key(&config.secret_key).map_err(|e| anyhow!("Invalid PASERK key: {}", e))?;
 
     let parsed_token = PasetoParser::<V4, Local>::default()
         .parse(token, &key)
@@ -275,7 +276,7 @@ pub async fn generate_tunnel_token(
     };
 
     // Parse PASERK key from config
-    let key = PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(&config.secret_key)
+    let key = parse_local_key(&config.secret_key)
         .map_err(|e| anyhow!("Invalid PASERK key in config: {}", e))?;
 
     // Build PASETO token with claims

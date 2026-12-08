@@ -265,7 +265,7 @@ async fn admin_login_handler(
         exp,
     };
 
-    let key = match PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(&state.config.secret_key) {
+    let key = match crate::paserk::parse_local_key(&state.config.secret_key) {
         Ok(key) => key,
         Err(_) => return make_admin_error_response(StatusCode::INTERNAL_SERVER_ERROR),
     };
