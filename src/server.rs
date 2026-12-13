@@ -1271,3 +1271,103 @@ mod directory_zip_tests {
         assert_eq!((ts.hour(), ts.minute(), ts.second()), (12, 30, 10));
     }
 }
+
+#[cfg(test)]
+mod download_token_tests {
+    use super::*;
+    use crate::auth::tests::test_config;
+    use crate::auth::{encrypt_token, generate_secret_key, generate_token_with_options};
+    use axum::extract::{Query, State};
+    use axum::response::IntoResponse;
+
+    fn test_state(secret_key: &str) -> AppState {
+        AppState {
+            config: test_config(secret_key),
+            download_tracker: Arc::new(Mutex::new(TimedMap::new())),
+            challenge_store: Default::default(),
+            tunnel_manager: None,
+        }
+    }
+
+    /// Request a download with `token` and return the response status
+    async fn download_status(state: &AppState, token: &str) -> StatusCode {
+        let query = Query(DownloadQuery {
+            token: token.to_string(),
+        });
+        match download_handler(State(state.clone()), HeaderMap::new(), query).await {
+            Ok(response) => response.status(),
+            Err(error) => error.into_response().status(),
+        }
+    }
+
+    fn shared_file() -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"hello").unwrap();
+        file
+    }
+
+    #[tokio::test]
+    async fn valid_token_downloads() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let file = shared_file();
+        let token = generate_token_with_options(&state.config, file.path(), 3600, None, None)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(download_status(&state, &token).await, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_token_is_not_found() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let file = shared_file();
+        let path = file.path().to_string_lossy().to_string();
+        let exp = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(1);
+        let token = encrypt_token(
+            &key,
+            exp,
+            &[
+                ("path", &path),
+                ("id", "0011223344556677"),
+                ("source", "filesystem"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(download_status(&state, &token).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn invalid_token_is_not_found() {
+        let state = test_state(&generate_secret_key().unwrap());
+        assert_eq!(
+            download_status(&state, "v4.local.not-a-token").await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn token_stops_working_after_max_uses() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let file = shared_file();
+        let limited = generate_token_with_options(&state.config, file.path(), 3600, Some(2), None)
+            .await
+            .unwrap();
+        let other = generate_token_with_options(&state.config, file.path(), 3600, Some(2), None)
+            .await
+            .unwrap();
+
+        assert_eq!(download_status(&state, &limited).await, StatusCode::OK);
+        assert_eq!(download_status(&state, &limited).await, StatusCode::OK);
+        assert_eq!(
+            download_status(&state, &limited).await,
+            StatusCode::NOT_FOUND
+        );
+
+        // Each token counts its own uses
+        assert_eq!(download_status(&state, &other).await, StatusCode::OK);
+    }
+}

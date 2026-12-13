@@ -319,7 +319,7 @@ pub async fn generate_tunnel_url(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Generated with rusty_paseto 0.10.1 before the switch to pasetors, to prove that
@@ -329,7 +329,7 @@ mod tests {
     const LEGACY_ADMIN_TOKEN: &str = "v4.local.TPLLNoVkDYCJHCMpyDfN9y1bsVS3yI6SccbxhIeXm_fLOuIyLkSlj-IEY6PVqzKWDG0MvT12Yrrv0Qm0zm_8OKOCDK3Ny0n2iupYtpNUsVR52CipsngJ5njn5UeL5hC8AHrTePQbjUBItDB3BwFbVxPaY0XEEsp0KbNz6bZ6zc3dSNPZYs6soqZHQITUzbDXF0c9AV4l31jWuphHwYV3makbmzz1yb6V0XuqcKQBkNZnCkgKNw";
     const LEGACY_EXPIRED_TOKEN: &str = "v4.local.63_V5JufvnDYDPYlpc8qM7cHPSld2t-O6Efb-nGAsDOgIUeTx4rR6M7JSj4dKQ33gawpmzl765I64bttDGPIeEEPUqSGy7qs7R4bTNDEBMUUUCiEj4FELE7uedpKM9e4FcJzwM2SGeJWQqwlioZorkvYekhe2wZkndRcABE3-Z9KwTmULLsOsPl01yCF2STffyehypzI9gYCzv6uqNHGCMauo8Uo1TcE_3txu4-6WAImQy7OUHq7Voe1YnxlHlJWeQ-L6ArkIO4aAx6O7gJlKV1umxxZcqifYap7dK_WRpBXi1NeXJwP87eFifgYEXhw";
 
-    fn test_config(secret_key: &str) -> Config {
+    pub(crate) fn test_config(secret_key: &str) -> Config {
         Config {
             base_url: "http://localhost:3000".to_string(),
             port: 3000,
@@ -469,5 +469,88 @@ mod tests {
         assert!(verify_admin_token(&config, &admin).await.unwrap());
         let other = encrypt_token(&key, exp, &[("user", "someone")]).unwrap();
         assert!(!verify_admin_token(&config, &other).await.unwrap());
+    }
+
+    /// Encrypt a file token with the given key, letting the test change its claims first
+    fn encrypt_file_token_with(secret_key: &str, edit: impl FnOnce(&mut Claims)) -> String {
+        let key = parse_secret_key(secret_key).unwrap();
+        let mut claims = Claims::new().unwrap();
+        for (name, value) in [
+            ("path", "/srv/files/report.pdf"),
+            ("id", "0011223344556677"),
+            ("source", "filesystem"),
+        ] {
+            claims.add_additional(name, value).unwrap();
+        }
+        edit(&mut claims);
+        local::encrypt(&key, &claims, None, None).unwrap()
+    }
+
+    /// RFC 3339 time `offset` from now, for setting time claims in tests
+    fn time_from_now(offset: SignedDuration) -> String {
+        (Timestamp::now() + offset).to_string()
+    }
+
+    #[tokio::test]
+    async fn unedited_test_token_verifies() {
+        // Guards the rejection tests below: they must fail because of their edit alone
+        let key = generate_secret_key().unwrap();
+        let token = encrypt_file_token_with(&key, |_| {});
+        assert!(verify_token_and_get_claims(&key, &token).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn new_expired_file_token_is_rejected() {
+        let key = generate_secret_key().unwrap();
+        let exp = Timestamp::now() - SignedDuration::from_mins(1);
+        let token = encrypt_token(
+            &key,
+            exp,
+            &[
+                ("path", "/srv/files/report.pdf"),
+                ("id", "0011223344556677"),
+            ],
+        )
+        .unwrap();
+        assert!(verify_token_and_get_claims(&key, &token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn new_expired_admin_token_is_rejected() {
+        let key = generate_secret_key().unwrap();
+        let exp = Timestamp::now() - SignedDuration::from_mins(1);
+        let token = encrypt_token(&key, exp, &[("user", "admin")]).unwrap();
+        assert!(verify_admin_token(&test_config(&key), &token)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn token_without_expiry_is_rejected() {
+        let key = generate_secret_key().unwrap();
+        let token = encrypt_file_token_with(&key, |claims| claims.non_expiring());
+        assert!(verify_token_and_get_claims(&key, &token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn token_not_valid_yet_is_rejected() {
+        let key = generate_secret_key().unwrap();
+        let token = encrypt_file_token_with(&key, |claims| {
+            claims
+                .not_before(&time_from_now(SignedDuration::from_hours(1)))
+                .unwrap()
+        });
+        assert!(verify_token_and_get_claims(&key, &token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn token_issued_in_the_future_is_rejected() {
+        let key = generate_secret_key().unwrap();
+        let token = encrypt_file_token_with(&key, |claims| {
+            claims
+                .issued_at(&time_from_now(SignedDuration::from_hours(1)))
+                .unwrap()
+        });
+        assert!(verify_token_and_get_claims(&key, &token).await.is_err());
     }
 }
