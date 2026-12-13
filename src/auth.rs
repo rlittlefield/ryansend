@@ -2,8 +2,13 @@ use anyhow::{anyhow, Result};
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use jiff::{SignedDuration, Timestamp};
 use log::info;
+use pasetors::claims::{Claims, ClaimsValidationRules};
+use pasetors::keys::{Generate, SymmetricKey};
+use pasetors::paserk::FormatAsPaserk;
+use pasetors::token::UntrustedToken;
+use pasetors::version4::V4;
+use pasetors::{local, Local};
 use rand::{rng, RngExt};
-use rusty_paseto::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -34,6 +39,47 @@ fn default_source() -> TokenSource {
 pub struct AdminTokenClaims {
     pub user: String,
     pub exp: Timestamp,
+}
+
+/// Parse the v4.local secret key stored in the config as a PASERK string
+fn parse_secret_key(paserk: &str) -> Result<SymmetricKey<V4>> {
+    SymmetricKey::<V4>::try_from(paserk).map_err(|e| anyhow!("Invalid PASERK key in config: {}", e))
+}
+
+/// Generate a random v4.local secret key, encoded as a PASERK string
+pub fn generate_secret_key() -> Result<String> {
+    let key = SymmetricKey::<V4>::generate()?;
+    let mut paserk = String::new();
+    FormatAsPaserk::fmt(&key, &mut paserk).map_err(|_| anyhow!("Failed to encode PASERK key"))?;
+    Ok(paserk)
+}
+
+/// Encrypt a v4.local token that expires at `exp` and carries `custom` string claims.
+/// `iat` and `nbf` are set to the current time.
+pub fn encrypt_token(secret_key: &str, exp: Timestamp, custom: &[(&str, &str)]) -> Result<String> {
+    let key = parse_secret_key(secret_key)?;
+    let mut claims = Claims::new()?;
+    claims.expiration(&exp.to_string())?;
+    for (name, value) in custom {
+        claims.add_additional(name, *value)?;
+    }
+    Ok(local::encrypt(&key, &claims, None, None)?)
+}
+
+/// Decrypt a v4.local token and validate its `exp`, `nbf` and `iat` claims
+fn decrypt_token(secret_key: &str, token: &str) -> Result<Claims> {
+    let key = parse_secret_key(secret_key)?;
+    let untrusted = UntrustedToken::<Local, V4>::try_from(token)?;
+    let trusted = local::decrypt(&key, &untrusted, &ClaimsValidationRules::new(), None, None)?;
+    trusted
+        .payload_claims()
+        .cloned()
+        .ok_or_else(|| anyhow!("Token has no claims"))
+}
+
+/// Read a string claim from decrypted token claims
+fn str_claim<'a>(claims: &'a Claims, name: &str) -> Option<&'a str> {
+    claims.get_claim(name).and_then(|v| v.as_str())
 }
 
 pub async fn generate_token(
@@ -73,49 +119,22 @@ pub async fn generate_token_with_options(
         source: TokenSource::FileSystem,
     };
 
-    // Parse PASERK key from config
-    let key = PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(&config.secret_key)
-        .map_err(|e| anyhow!("Invalid PASERK key in config: {}", e))?;
-
-    // Build PASETO token with claims
     let source_str = match claims.source {
         TokenSource::FileSystem => "filesystem",
         TokenSource::Tunnel => "tunnel",
     };
+    let max_uses_str = claims.max_uses.map(|uses| uses.to_string());
 
-    let token = if let (Some(max_uses), Some(ref note)) = (max_uses, &claims.note) {
-        PasetoBuilder::<V4, Local>::default()
-            .set_claim(ExpirationClaim::try_from(claims.exp.to_string())?)
-            .set_claim(CustomClaim::try_from(("path", claims.path.clone()))?)
-            .set_claim(CustomClaim::try_from(("id", claims.id.clone()))?)
-            .set_claim(CustomClaim::try_from(("max_uses", max_uses.to_string()))?)
-            .set_claim(CustomClaim::try_from(("note", note.clone()))?)
-            .set_claim(CustomClaim::try_from(("source", source_str))?)
-            .build(&key)?
-    } else if let Some(max_uses) = max_uses {
-        PasetoBuilder::<V4, Local>::default()
-            .set_claim(ExpirationClaim::try_from(claims.exp.to_string())?)
-            .set_claim(CustomClaim::try_from(("path", claims.path.clone()))?)
-            .set_claim(CustomClaim::try_from(("id", claims.id.clone()))?)
-            .set_claim(CustomClaim::try_from(("max_uses", max_uses.to_string()))?)
-            .set_claim(CustomClaim::try_from(("source", source_str))?)
-            .build(&key)?
-    } else if let Some(ref note) = claims.note {
-        PasetoBuilder::<V4, Local>::default()
-            .set_claim(ExpirationClaim::try_from(claims.exp.to_string())?)
-            .set_claim(CustomClaim::try_from(("path", claims.path.clone()))?)
-            .set_claim(CustomClaim::try_from(("id", claims.id.clone()))?)
-            .set_claim(CustomClaim::try_from(("note", note.clone()))?)
-            .set_claim(CustomClaim::try_from(("source", source_str))?)
-            .build(&key)?
-    } else {
-        PasetoBuilder::<V4, Local>::default()
-            .set_claim(ExpirationClaim::try_from(claims.exp.to_string())?)
-            .set_claim(CustomClaim::try_from(("path", claims.path.clone()))?)
-            .set_claim(CustomClaim::try_from(("id", claims.id.clone()))?)
-            .set_claim(CustomClaim::try_from(("source", source_str))?)
-            .build(&key)?
-    };
+    let mut custom = vec![("path", claims.path.as_str()), ("id", claims.id.as_str())];
+    if let Some(ref uses) = max_uses_str {
+        custom.push(("max_uses", uses.as_str()));
+    }
+    if let Some(ref note) = claims.note {
+        custom.push(("note", note.as_str()));
+    }
+    custom.push(("source", source_str));
+
+    let token = encrypt_token(&config.secret_key, claims.exp, &custom)?;
 
     Ok(token)
 }
@@ -185,37 +204,27 @@ pub async fn generate_url_with_options(
 }
 
 pub async fn verify_token_and_get_claims(secret_key: &str, token: &str) -> Result<TokenClaims> {
-    // Parse PASERK key from config
-    let key = PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(secret_key)
-        .map_err(|e| anyhow!("Invalid PASERK key in config: {}", e))?;
-
-    // Parse and validate PASETO token
-    let parsed_token = PasetoParser::<V4, Local>::default().parse(token, &key)?;
+    let parsed_token = decrypt_token(secret_key, token)?;
 
     // Extract claims
-    let path = parsed_token["path"]
-        .as_str()
-        .ok_or_else(|| anyhow!("Missing or invalid path claim"))?;
+    let path =
+        str_claim(&parsed_token, "path").ok_or_else(|| anyhow!("Missing or invalid path claim"))?;
 
-    let id = parsed_token["id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("Missing or invalid id claim"))?;
+    let id =
+        str_claim(&parsed_token, "id").ok_or_else(|| anyhow!("Missing or invalid id claim"))?;
 
-    let exp_str = parsed_token["exp"]
-        .as_str()
-        .ok_or_else(|| anyhow!("Missing or invalid exp claim"))?;
+    let exp_str =
+        str_claim(&parsed_token, "exp").ok_or_else(|| anyhow!("Missing or invalid exp claim"))?;
 
     let exp: Timestamp = exp_str
         .parse()
         .map_err(|e| anyhow!("Invalid expiration format: {}", e))?;
 
-    let max_uses = parsed_token["max_uses"]
-        .as_str()
-        .and_then(|s| s.parse::<u32>().ok());
+    let max_uses = str_claim(&parsed_token, "max_uses").and_then(|s| s.parse::<u32>().ok());
 
-    let note = parsed_token["note"].as_str().map(|s| s.to_string());
+    let note = str_claim(&parsed_token, "note").map(|s| s.to_string());
 
-    let source = match parsed_token["source"].as_str() {
+    let source = match str_claim(&parsed_token, "source") {
         Some("tunnel") => TokenSource::Tunnel,
         _ => TokenSource::FileSystem,
     };
@@ -231,16 +240,10 @@ pub async fn verify_token_and_get_claims(secret_key: &str, token: &str) -> Resul
 }
 
 pub async fn verify_admin_token(config: &Config, token: &str) -> Result<bool> {
-    let key = PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(&config.secret_key)
-        .map_err(|e| anyhow!("Invalid PASERK key: {}", e))?;
+    let parsed_token =
+        decrypt_token(&config.secret_key, token).map_err(|_| anyhow!("Invalid token"))?;
 
-    let parsed_token = PasetoParser::<V4, Local>::default()
-        .parse(token, &key)
-        .map_err(|_| anyhow!("Invalid token"))?;
-
-    let user = parsed_token["user"]
-        .as_str()
-        .ok_or_else(|| anyhow!("Missing user claim"))?;
+    let user = str_claim(&parsed_token, "user").ok_or_else(|| anyhow!("Missing user claim"))?;
 
     Ok(user == "admin")
 }
@@ -274,21 +277,17 @@ pub async fn generate_tunnel_token(
         source: TokenSource::Tunnel,
     };
 
-    // Parse PASERK key from config
-    let key = PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(&config.secret_key)
-        .map_err(|e| anyhow!("Invalid PASERK key in config: {}", e))?;
-
-    // Build PASETO token with claims
-    let token = PasetoBuilder::<V4, Local>::default()
-        .set_claim(ExpirationClaim::try_from(claims.exp.to_string())?)
-        .set_claim(CustomClaim::try_from(("path", claims.path.clone()))?)
-        .set_claim(CustomClaim::try_from(("id", claims.id.clone()))?)
-        .set_claim(CustomClaim::try_from((
-            "note",
-            claims.note.clone().unwrap_or_default(),
-        ))?)
-        .set_claim(CustomClaim::try_from(("source", "tunnel"))?)
-        .build(&key)?;
+    let note = claims.note.clone().unwrap_or_default();
+    let token = encrypt_token(
+        &config.secret_key,
+        claims.exp,
+        &[
+            ("path", &claims.path),
+            ("id", &claims.id),
+            ("note", &note),
+            ("source", "tunnel"),
+        ],
+    )?;
 
     info!(
         "Download URL generated for tunnel file: {} [token_id: {}] (note: \"{}\")",
@@ -317,4 +316,158 @@ pub async fn generate_tunnel_url(
         token
     );
     Ok(download_url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Generated with rusty_paseto 0.10.1 before the switch to pasetors, to prove that
+    // existing config keys and issued tokens still work.
+    const LEGACY_KEY: &str = "k4.local.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+    const LEGACY_FILE_TOKEN: &str = "v4.local.lAby3QVxW9wLpLIrkme1mjiR8AIFftJiCtLJBw08ReKpKb3ImPHM_ZT2zN5aBr5yejVyZSWQuysEW7f17Sb69O3Z5h7CG-HCggblkpwaHtJs2dy33_vGjVdsFlDP00BoKB3zQqTNVjF0YImW53oQSLnAoOIjaqUPsHDBoe_SN5t0uDUkEN227BR_OxmHdiu5qar2BVXie4uPv_qJKy0mcQ2JtMh6m5uOIkaUmI_pl9Nl1h90OyLSv869l9_6Z8IqtsjVro-hwZaElhefch49t6weo1--kJ3-N7JOnvfnSKaJtsQqXnFulbksxuBPhgNYFNcZHgIBBrtNpARrk7HyPI8eQx1ddfgxG0grqg63YhtQBKztSCXyM7hj2nBYyw";
+    const LEGACY_ADMIN_TOKEN: &str = "v4.local.TPLLNoVkDYCJHCMpyDfN9y1bsVS3yI6SccbxhIeXm_fLOuIyLkSlj-IEY6PVqzKWDG0MvT12Yrrv0Qm0zm_8OKOCDK3Ny0n2iupYtpNUsVR52CipsngJ5njn5UeL5hC8AHrTePQbjUBItDB3BwFbVxPaY0XEEsp0KbNz6bZ6zc3dSNPZYs6soqZHQITUzbDXF0c9AV4l31jWuphHwYV3makbmzz1yb6V0XuqcKQBkNZnCkgKNw";
+    const LEGACY_EXPIRED_TOKEN: &str = "v4.local.63_V5JufvnDYDPYlpc8qM7cHPSld2t-O6Efb-nGAsDOgIUeTx4rR6M7JSj4dKQ33gawpmzl765I64bttDGPIeEEPUqSGy7qs7R4bTNDEBMUUUCiEj4FELE7uedpKM9e4FcJzwM2SGeJWQqwlioZorkvYekhe2wZkndRcABE3-Z9KwTmULLsOsPl01yCF2STffyehypzI9gYCzv6uqNHGCMauo8Uo1TcE_3txu4-6WAImQy7OUHq7Voe1YnxlHlJWeQ-L6ArkIO4aAx6O7gJlKV1umxxZcqifYap7dK_WRpBXi1NeXJwP87eFifgYEXhw";
+
+    fn test_config(secret_key: &str) -> Config {
+        Config {
+            base_url: "http://localhost:3000".to_string(),
+            port: 3000,
+            secret_key: secret_key.to_string(),
+            admin: None,
+            remove_kofi: false,
+            tls_port: None,
+            cert_path: None,
+            cert_key_path: None,
+            use_letsencrypt_cert: false,
+            lets_encrypt: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_file_token_still_verifies() {
+        let claims = verify_token_and_get_claims(LEGACY_KEY, LEGACY_FILE_TOKEN)
+            .await
+            .expect("legacy token should verify");
+        assert_eq!(claims.path, "/srv/files/report.pdf");
+        assert_eq!(claims.id, "0123456789abcdef");
+        assert_eq!(claims.max_uses, Some(3));
+        assert_eq!(claims.note.as_deref(), Some("for dana"));
+        assert_eq!(claims.source, TokenSource::FileSystem);
+        assert_eq!(
+            claims.exp,
+            "2099-01-01T00:00:00.123456789Z"
+                .parse::<Timestamp>()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_admin_token_still_verifies() {
+        let config = test_config(LEGACY_KEY);
+        assert!(verify_admin_token(&config, LEGACY_ADMIN_TOKEN)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn expired_token_is_rejected() {
+        assert!(
+            verify_token_and_get_claims(LEGACY_KEY, LEGACY_EXPIRED_TOKEN)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn token_from_another_key_is_rejected() {
+        let other_key = generate_secret_key().unwrap();
+        assert!(verify_token_and_get_claims(&other_key, LEGACY_FILE_TOKEN)
+            .await
+            .is_err());
+        assert!(
+            verify_admin_token(&test_config(&other_key), LEGACY_ADMIN_TOKEN)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn tampered_token_is_rejected() {
+        // Flip one character in the middle of the encrypted payload
+        let mid = LEGACY_FILE_TOKEN.len() / 2;
+        let mut tampered = LEGACY_FILE_TOKEN.to_string();
+        let replacement = if &tampered[mid..=mid] == "A" {
+            "B"
+        } else {
+            "A"
+        };
+        tampered.replace_range(mid..=mid, replacement);
+        assert!(verify_token_and_get_claims(LEGACY_KEY, &tampered)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn generated_key_is_v4_local_paserk() {
+        let key = generate_secret_key().unwrap();
+        assert!(key.starts_with("k4.local."));
+        assert!(parse_secret_key(&key).is_ok());
+        assert_ne!(key, generate_secret_key().unwrap());
+    }
+
+    #[tokio::test]
+    async fn new_file_token_round_trips() {
+        let key = generate_secret_key().unwrap();
+        let config = test_config(&key);
+        let file = tempfile::NamedTempFile::new().unwrap();
+
+        let token = generate_token_with_options(
+            &config,
+            file.path(),
+            3600,
+            Some(5),
+            Some("hello".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(token.starts_with("v4.local."));
+
+        let claims = verify_token_and_get_claims(&key, &token).await.unwrap();
+        assert_eq!(claims.path, file.path().to_string_lossy());
+        assert_eq!(claims.id.len(), 16);
+        assert_eq!(claims.max_uses, Some(5));
+        assert_eq!(claims.note.as_deref(), Some("hello"));
+        assert_eq!(claims.source, TokenSource::FileSystem);
+
+        let plain = generate_token(&config, file.path(), 3600).await.unwrap();
+        let claims = verify_token_and_get_claims(&key, &plain).await.unwrap();
+        assert_eq!(claims.max_uses, None);
+        assert_eq!(claims.note, None);
+    }
+
+    #[tokio::test]
+    async fn new_tunnel_token_round_trips() {
+        let key = generate_secret_key().unwrap();
+        let config = test_config(&key);
+        let token = generate_tunnel_token(&config, "abc".into(), "a.txt".into(), 42, 60)
+            .await
+            .unwrap();
+        let claims = verify_token_and_get_claims(&key, &token).await.unwrap();
+        assert_eq!(claims.path, "a.txt");
+        assert_eq!(claims.id, "abc");
+        assert_eq!(claims.source, TokenSource::Tunnel);
+        assert_eq!(claims.note.as_deref(), Some("Tunnel transfer: 42 bytes"));
+    }
+
+    #[tokio::test]
+    async fn new_admin_token_round_trips() {
+        let key = generate_secret_key().unwrap();
+        let config = test_config(&key);
+        let exp = Timestamp::now() + SignedDuration::from_hours(1);
+        let admin = encrypt_token(&key, exp, &[("user", "admin")]).unwrap();
+        assert!(verify_admin_token(&config, &admin).await.unwrap());
+        let other = encrypt_token(&key, exp, &[("user", "someone")]).unwrap();
+        assert!(!verify_admin_token(&config, &other).await.unwrap());
+    }
 }
