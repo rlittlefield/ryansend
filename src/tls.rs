@@ -32,7 +32,10 @@ pub struct TlsCertificate {
 impl TlsCertificate {
     /// Create a rustls ServerConfig from this certificate
     pub fn into_server_config(self) -> Result<ServerConfig> {
-        let config = ServerConfig::builder()
+        let provider = Arc::new(crypto_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow!("Failed to set TLS protocol versions: {}", e))?
             .with_no_client_auth()
             .with_single_cert(self.cert_chain, self.private_key)
             .map_err(|e| anyhow!("Failed to create TLS server config: {}", e))?;
