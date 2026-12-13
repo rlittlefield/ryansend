@@ -14,7 +14,6 @@ use fast_glob::glob_match;
 use jiff::{SignedDuration, Timestamp};
 use log::{error, info, warn};
 
-use rusty_paseto::prelude::*;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -265,22 +264,11 @@ async fn admin_login_handler(
         exp,
     };
 
-    let key = match PasetoSymmetricKey::<V4, Local>::try_from_paserk_str(&state.config.secret_key) {
-        Ok(key) => key,
-        Err(_) => return make_admin_error_response(StatusCode::INTERNAL_SERVER_ERROR),
-    };
-
-    let token = match PasetoBuilder::<V4, Local>::default()
-        .set_claim(
-            ExpirationClaim::try_from(claims.exp.to_string())
-                .expect("Failed to convert expiration claim to RFC3339"),
-        )
-        .set_claim(
-            CustomClaim::try_from(("user", claims.user.clone()))
-                .expect("Failed to create user custom claim"),
-        )
-        .build(&key)
-    {
+    let token = match crate::auth::encrypt_token(
+        &state.config.secret_key,
+        claims.exp,
+        &[("user", &claims.user)],
+    ) {
         Ok(token) => token,
         Err(_) => return make_admin_error_response(StatusCode::INTERNAL_SERVER_ERROR),
     };
