@@ -2266,7 +2266,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "ryansend"
-version = "1.12.7"
+version = "1.12.8"
 dependencies = [
  "anyhow",
  "argon2",
