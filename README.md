@@ -147,13 +147,9 @@ Once you have ryansend cli installed with cargo, you can then run `./scripts/ins
 
 ## Contributing
 
-We welcome contributions from the community! To contribute to ryansend, please:
+We welcome contributions from the community! See [CONTRIBUTING.md](CONTRIBUTING.md) for how to get started.
 
-1. **Sign off your commits** - This project uses the [Developer Certificate of Origin (DCO)](DCO) to ensure proper licensing of contributions
-2. **Use `git commit -s`** to automatically add your sign-off line
-3. **Follow the guidelines** in [CONTRIBUTING.md](CONTRIBUTING.md)
-
-All contributions must include a `Signed-off-by` line to certify that you have the right to submit your changes under the project's MIT license.
+By opening a pull request, you certify that the code is yours to give and license it under the project's MIT license.
 
 ## License
 
