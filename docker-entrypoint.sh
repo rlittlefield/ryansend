@@ -71,4 +71,6 @@ log "License files: /ryansend/"
 
 # Switch to the application user and run ryansend
 log "Switching to user appuser (UID $PUID) and starting ryansend"
-exec gosu appuser ryansend "$@"
+export HOME=/data
+exec setpriv --reuid="$(id -u appuser)" --regid="$(id -g appuser)" --init-groups \
+    ryansend "$@"

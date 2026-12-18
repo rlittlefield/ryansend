@@ -106,7 +106,7 @@ commands:
           command: |
             set -euo pipefail
             TAG_NAME="$DOCKER_USERNAME/ryansend:$CARGO_VERSION-<< parameters.arch >>"
-            docker build \
+            docker build --pull \
               --tag "$TAG_NAME" \
               --label "org.opencontainers.image.title=ryansend" \
               --label "org.opencontainers.image.description=A secure file sharing tool using PASETO tokens" \
@@ -189,7 +189,7 @@ jobs:
       - run:
           name: Build Docker image (test only)
           command: |
-            docker build -t ryansend:${CARGO_VERSION} .
+            docker build --pull -t ryansend:${CARGO_VERSION} .
             echo "Successfully built Docker image ryansend:${CARGO_VERSION}"
 
   security-audit:
