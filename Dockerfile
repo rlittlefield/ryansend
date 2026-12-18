@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for ryansend
-FROM rust:1.100.1-bookworm AS builder
+FROM rust:1.100.1-trixie AS builder
 
 WORKDIR /usr/src/app
 
@@ -23,12 +23,17 @@ RUN cargo build --release --locked
 # Generate license compliance file
 RUN cargo about generate about.hbs > licenses.html
 
-# Runtime stage - using Debian slim for glibc compatibility
-FROM debian:bookworm-slim
+# Runtime stage - using Debian slim for glibc compatibility.
+# Must match the builder's Debian release so the binary's glibc is available.
+FROM debian:trixie-slim
 
-# Install CA certificates and gosu for user switching
+# Pull in security updates published since the base image was built, then
+# install CA certificates. The entrypoint drops privileges with setpriv from
+# util-linux, which is already in the base image, so no gosu (its bundled Go
+# runtime carried most of the image's CVEs).
 RUN apt-get update && \
-    apt-get install -y ca-certificates gosu && \
+    apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy the binary, entrypoint script, and license files from builder stage
