@@ -134,6 +134,8 @@ pub struct DownloadQuery {
     /// Set by the preview page: serve a previewable file with its real type, to show in the page
     #[serde(default)]
     inline: bool,
+    /// For a folder token: one file inside the folder, as a `/`-separated relative path
+    file: Option<String>,
 }
 
 /// Files up to this size show their preview as the page loads; larger ones wait for a click.
@@ -165,6 +167,70 @@ fn preview_type(path: &FsPath) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// Most files a folder's view page lists, so a huge tree can't make a huge page
+const FOLDER_LIST_LIMIT: usize = 1000;
+
+/// The regular file at `relative` inside the shared folder `root`, or None if there isn't one.
+/// Only plain relative paths with no symlinks anywhere along them are accepted: the same files
+/// the folder listing and its ZIP include.
+async fn resolve_folder_file(root: &FsPath, relative: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let relative = FsPath::new(relative);
+    let mut components = relative.components().peekable();
+    components.peek()?;
+    if !components.all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let root = fs::canonicalize(root).await.ok()?;
+    let expected = root.join(relative);
+    // A symlink anywhere along the path makes the canonical form differ
+    if fs::canonicalize(&expected).await.ok()? != expected {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(&expected).await.ok()?;
+    metadata.is_file().then_some(expected)
+}
+
+struct FolderFile {
+    /// Path inside the folder for display
+    name: String,
+    /// Path inside the folder for links, or None if it isn't valid UTF-8 and can't be linked
+    link: Option<String>,
+    size: u64,
+}
+
+/// The files in a shared folder, in the order its ZIP holds them, and whether the list was cut
+/// short at FOLDER_LIST_LIMIT.
+async fn list_folder(root: &FsPath) -> Result<(Vec<FolderFile>, bool)> {
+    use std::path::Component;
+    let mut walker = ZipWalker::new(root.to_path_buf());
+    let mut files = Vec::new();
+    while let Some(item) = walker.next().await? {
+        let ZipItem::File { path, name } = item else {
+            continue;
+        };
+        if files.len() == FOLDER_LIST_LIMIT {
+            return Ok((files, true));
+        }
+        let link = path.strip_prefix(root).ok().and_then(|relative| {
+            relative
+                .components()
+                .map(|c| match c {
+                    Component::Normal(part) => part.to_str(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| parts.join("/"))
+        });
+        let size = fs::symlink_metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        files.push(FolderFile { name, link, size });
+    }
+    Ok((files, false))
+}
+
 #[derive(Template)]
 #[template(path = "view.html")]
 struct ViewTemplate {
@@ -172,14 +238,108 @@ struct ViewTemplate {
     size_display: Option<String>,
     download_url: String,
     preview: Option<Preview>,
+    folder: Option<Folder>,
+}
+
+struct Folder {
+    entries: Vec<FolderEntry>,
+    /// More files than FOLDER_LIST_LIMIT, so only the first ones are listed
+    truncated: bool,
+    /// The file picked from the list, shown below it
+    selected: Option<SelectedFile>,
+}
+
+struct FolderEntry {
+    name: String,
+    size_display: String,
+    /// Opens this file's preview; only for media, and never for limited tokens
+    view_url: Option<String>,
+    /// Never for limited tokens: each download would spend a use
+    download_url: Option<String>,
+    selected: bool,
+}
+
+struct SelectedFile {
+    name: String,
+    size_display: String,
+    download_url: String,
+    preview: Option<Preview>,
 }
 
 struct Preview {
     /// "image", "video" or "audio"
     kind: &'static str,
+    /// The file's name, for the image's alt text
+    name: String,
     src: String,
     /// Show it as the page loads, rather than behind a View or Play button
     auto: bool,
+}
+
+/// The listing for a shared folder's view page, with the file named by `params.file` selected.
+/// `linkable` is false for limited tokens, which list files but offer no links that spend uses.
+async fn folder_view(root: &FsPath, params: &DownloadQuery, linkable: bool) -> AppResult<Folder> {
+    let token = urlencoding::encode(&params.token);
+    let link = |relative: &str, route: &str| {
+        format!(
+            "{}?token={}&file={}",
+            route,
+            token,
+            urlencoding::encode(relative)
+        )
+    };
+
+    let (files, truncated) = list_folder(root)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to list shared folder: {}", e))?;
+    let entries = files
+        .into_iter()
+        .map(|file| {
+            let linkable_path = file.link.as_deref().filter(|_| linkable);
+            FolderEntry {
+                selected: file.link.is_some() && file.link == params.file,
+                view_url: linkable_path
+                    .filter(|p| preview_type(FsPath::new(p)).is_some())
+                    .map(|p| link(p, "view")),
+                download_url: linkable_path.map(|p| link(p, "download")),
+                size_display: crate::admin::format_file_size(file.size),
+                name: file.name,
+            }
+        })
+        .collect();
+
+    let selected = match &params.file {
+        None => None,
+        Some(_) if !linkable => None,
+        Some(relative) => {
+            let path = resolve_folder_file(root, relative).await.ok_or_else(|| {
+                AppError::not_found(anyhow::anyhow!("File not found in shared folder"))
+            })?;
+            let size = fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let download_url = link(relative, "download");
+            Some(SelectedFile {
+                preview: preview_type(&path).map(|(kind, _)| Preview {
+                    kind,
+                    name: name.clone(),
+                    src: format!("{}&inline=true", download_url),
+                    auto: size <= AUTO_PREVIEW_MAX_BYTES,
+                }),
+                size_display: crate::admin::format_file_size(size),
+                download_url,
+                name,
+            })
+        }
+    };
+
+    Ok(Folder {
+        entries,
+        truncated,
+        selected,
+    })
 }
 
 /// A page with a download link and, for images, video and audio, a preview the browser plays.
@@ -222,6 +382,7 @@ pub async fn view_handler(
                 size_display: Some(crate::admin::format_file_size(conn.file_info.size)),
                 download_url,
                 preview: None,
+                folder: None,
             }
         }
         TokenSource::FileSystem => {
@@ -235,18 +396,25 @@ pub async fn view_handler(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "download".to_string());
             if metadata.is_dir() {
+                let folder = folder_view(&path, &params, claims.max_uses.is_none()).await?;
                 ViewTemplate {
                     file_name: format!("{}.zip", name),
                     size_display: None,
                     download_url,
                     preview: None,
+                    folder: Some(folder),
                 }
+            } else if params.file.is_some() {
+                return Err(AppError::not_found(anyhow::anyhow!(
+                    "Token is not for a folder"
+                )));
             } else {
                 // A limited token would spend a use on every range request a player makes
                 let preview = match claims.max_uses {
                     Some(_) => None,
                     None => preview_type(&path).map(|(kind, _)| Preview {
                         kind,
+                        name: name.clone(),
                         src: format!("{}&inline=true", download_url),
                         auto: metadata.len() <= AUTO_PREVIEW_MAX_BYTES,
                     }),
@@ -256,6 +424,7 @@ pub async fn view_handler(
                     size_display: Some(crate::admin::format_file_size(metadata.len())),
                     download_url,
                     preview,
+                    folder: None,
                 }
             }
         }
@@ -530,7 +699,12 @@ impl ZipWalker {
                     }
                 }
             }
-            children.sort_by_key(|entry| entry.file_name());
+            children.sort_by(|a, b| {
+                natural_cmp(
+                    &a.file_name().to_string_lossy(),
+                    &b.file_name().to_string_lossy(),
+                )
+            });
 
             let mut subdirs = Vec::new();
             for child in children {
@@ -568,6 +742,38 @@ impl ZipWalker {
             self.pending.extend(subdirs.into_iter().rev());
         }
     }
+}
+
+/// Orders names the way people expect: runs of digits compare as numbers, so `shot_2` comes
+/// before `shot_10`, and letters compare ignoring case. Ties fall back to plain string order so
+/// the result is always the same.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut x, mut y) = (a, b);
+    while let (Some(cx), Some(cy)) = (x.chars().next(), y.chars().next()) {
+        let ordering = if cx.is_ascii_digit() && cy.is_ascii_digit() {
+            let end_x = x.find(|c: char| !c.is_ascii_digit()).unwrap_or(x.len());
+            let end_y = y.find(|c: char| !c.is_ascii_digit()).unwrap_or(y.len());
+            let (nx, ny) = (&x[..end_x], &y[..end_y]);
+            x = &x[end_x..];
+            y = &y[end_y..];
+            let (tx, ty) = (nx.trim_start_matches('0'), ny.trim_start_matches('0'));
+            // Equal digit counts compare as text; more digits is a bigger number
+            tx.len()
+                .cmp(&ty.len())
+                .then_with(|| tx.cmp(ty))
+                // `01` after `1`
+                .then_with(|| nx.len().cmp(&ny.len()))
+        } else {
+            x = &x[cx.len_utf8()..];
+            y = &y[cy.len_utf8()..];
+            cx.to_lowercase().cmp(cy.to_lowercase())
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    x.len().cmp(&y.len()).then_with(|| a.cmp(b))
 }
 
 /// Whether the ZIP of `root` could exceed the classic format's limits (4 GiB of offsets or sizes,
@@ -961,12 +1167,22 @@ pub async fn download_handler(
         )));
     }
 
-    if path.is_dir() {
-        return stream_directory_as_zip(path, &claims).await;
-    }
+    let path = match (&params.file, path.is_dir()) {
+        (None, true) => return stream_directory_as_zip(path, &claims).await,
+        (None, false) => path,
+        (Some(relative), true) => resolve_folder_file(&path, relative).await.ok_or_else(|| {
+            warn!("No file '{}' in shared folder {}", relative, claims.path);
+            AppError::not_found(anyhow::anyhow!("File not found in shared folder"))
+        })?,
+        (Some(_), false) => {
+            return Err(AppError::not_found(anyhow::anyhow!(
+                "Token is not for a folder"
+            )))
+        }
+    };
 
     let file = fs::File::open(&path).await.map_err(|e| {
-        error!("Failed to open file {}: {}", claims.path, e);
+        error!("Failed to open file {}: {}", path.display(), e);
         anyhow::anyhow!("Failed to open file: {}", e)
     })?;
 
@@ -987,7 +1203,7 @@ pub async fn download_handler(
         .metadata()
         .await
         .map_err(|e| {
-            error!("Failed to get file metadata for {}: {}", claims.path, e);
+            error!("Failed to get file metadata for {}: {}", path.display(), e);
             anyhow::anyhow!("Failed to get file metadata: {}", e)
         })?
         .len();
@@ -999,73 +1215,79 @@ pub async fn download_handler(
         .and_then(|h| parse_range_header(h, file_size));
 
     // Determine response parameters based on range request
-    let (status_code, start, end, content_length, file_reader) = if let Some(range) = range_request
-    {
-        let start = range.start;
-        let end = range.end.unwrap_or(file_size - 1);
-        let content_length = end - start + 1;
+    let (status_code, start, end, content_length, file_reader) =
+        if let Some(range) = range_request {
+            let start = range.start;
+            let end = range.end.unwrap_or(file_size - 1);
+            let content_length = end - start + 1;
 
-        debug!(
-            "Range request for '{}': bytes {}-{}/{} ({} bytes)",
-            file_name, start, end, file_size, content_length
-        );
+            debug!(
+                "Range request for '{}': bytes {}-{}/{} ({} bytes)",
+                file_name, start, end, file_size, content_length
+            );
 
-        // Create a new file handle for seeking
-        let mut seekable_file = fs::File::open(&path).await.map_err(|e| {
-            error!("Failed to reopen file {}: {}", claims.path, e);
-            anyhow::anyhow!("Failed to reopen file: {}", e)
-        })?;
-
-        // Seek to the start position
-        seekable_file
-            .seek(SeekFrom::Start(start))
-            .await
-            .map_err(|e| {
-                error!(
-                    "Failed to seek to position {} in file {}: {}",
-                    start, claims.path, e
-                );
-                anyhow::anyhow!("Failed to seek to position {}: {}", start, e)
+            // Create a new file handle for seeking
+            let mut seekable_file = fs::File::open(&path).await.map_err(|e| {
+                error!("Failed to reopen file {}: {}", path.display(), e);
+                anyhow::anyhow!("Failed to reopen file: {}", e)
             })?;
 
-        // Take only the requested range
-        let limited_file = seekable_file.take(content_length);
+            // Seek to the start position
+            seekable_file
+                .seek(SeekFrom::Start(start))
+                .await
+                .map_err(|e| {
+                    error!(
+                        "Failed to seek to position {} in file {}: {}",
+                        start,
+                        path.display(),
+                        e
+                    );
+                    anyhow::anyhow!("Failed to seek to position {}: {}", start, e)
+                })?;
 
-        let note_info = match &claims.note {
-            Some(note) => format!(" (note: \"{}\")", note),
-            None => String::new(),
-        };
-        info!(
+            // Take only the requested range
+            let limited_file = seekable_file.take(content_length);
+
+            let note_info = match &claims.note {
+                Some(note) => format!(" (note: \"{}\")", note),
+                None => String::new(),
+            };
+            info!(
             "Partial file served: '{}' bytes {}-{}/{} ({} bytes) from path: {} [token_id: {}]{}",
-            file_name, start, end, file_size, content_length, claims.path, claims.id, note_info
+            file_name, start, end, file_size, content_length, path.display(), claims.id, note_info
         );
 
-        (
-            StatusCode::PARTIAL_CONTENT,
-            start,
-            end,
-            content_length,
-            Box::new(limited_file) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-        )
-    } else {
-        // No range request, serve the entire file
-        let note_info = match &claims.note {
-            Some(note) => format!(" (note: \"{}\")", note),
-            None => String::new(),
+            (
+                StatusCode::PARTIAL_CONTENT,
+                start,
+                end,
+                content_length,
+                Box::new(limited_file) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+            )
+        } else {
+            // No range request, serve the entire file
+            let note_info = match &claims.note {
+                Some(note) => format!(" (note: \"{}\")", note),
+                None => String::new(),
+            };
+            info!(
+                "File downloaded: '{}' ({} bytes) from path: {} [token_id: {}]{}",
+                file_name,
+                file_size,
+                path.display(),
+                claims.id,
+                note_info
+            );
+
+            (
+                StatusCode::OK,
+                0,
+                file_size - 1,
+                file_size,
+                Box::new(file) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+            )
         };
-        info!(
-            "File downloaded: '{}' ({} bytes) from path: {} [token_id: {}]{}",
-            file_name, file_size, claims.path, claims.id, note_info
-        );
-
-        (
-            StatusCode::OK,
-            0,
-            file_size - 1,
-            file_size,
-            Box::new(file) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-        )
-    };
 
     // Create the response stream and body
     let stream = ReaderStream::new(file_reader);
@@ -1393,6 +1615,38 @@ mod directory_zip_tests {
         assert_eq!(entries.keys().collect::<Vec<_>>(), [".._.._evil.txt"]);
     }
 
+    #[test]
+    fn natural_order_sorts_numbers_by_value() {
+        let mut names = vec![
+            "shot_10.png",
+            "shot_2.png",
+            "Shot_1.png",
+            "shot_01.png",
+            "b.txt",
+            "A.txt",
+            "shot_100.png",
+            "shot.png",
+            "99999999999999999999999.txt",
+            "3.txt",
+        ];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            [
+                "3.txt",
+                "99999999999999999999999.txt",
+                "A.txt",
+                "b.txt",
+                "shot.png",
+                "Shot_1.png",
+                "shot_01.png",
+                "shot_2.png",
+                "shot_10.png",
+                "shot_100.png",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn uses_zip64_only_when_limits_could_be_exceeded() {
         let dir = tempfile::tempdir().unwrap();
@@ -1461,6 +1715,7 @@ mod download_token_tests {
         let query = Query(DownloadQuery {
             token: token.to_string(),
             inline: false,
+            file: None,
         });
         match download_handler(State(state.clone()), HeaderMap::new(), query).await {
             Ok(response) => response.status(),
@@ -1549,6 +1804,7 @@ mod download_token_tests {
         let query = Query(DownloadQuery {
             token: token.to_string(),
             inline,
+            file: None,
         });
         match download_handler(State(state.clone()), HeaderMap::new(), query).await {
             Ok(response) => response,
@@ -1560,6 +1816,7 @@ mod download_token_tests {
         let query = Query(DownloadQuery {
             token: token.to_string(),
             inline: false,
+            file: None,
         });
         let response = match view_handler(State(state.clone()), query).await {
             Ok(response) => response,
@@ -1682,6 +1939,159 @@ mod download_token_tests {
         assert!(body.contains("id=\"show\""));
         assert!(body.contains("Play video"));
         assert!(body.contains("<template id=\"media\">"));
+    }
+
+    fn file_query(token: &str, file: Option<&str>, inline: bool) -> Query<DownloadQuery> {
+        Query(DownloadQuery {
+            token: token.to_string(),
+            inline,
+            file: file.map(str::to_string),
+        })
+    }
+
+    async fn download_in_folder(
+        state: &AppState,
+        token: &str,
+        file: &str,
+        inline: bool,
+    ) -> Response {
+        let query = file_query(token, Some(file), inline);
+        match download_handler(State(state.clone()), HeaderMap::new(), query).await {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        }
+    }
+
+    async fn view_in_folder(
+        state: &AppState,
+        token: &str,
+        file: Option<&str>,
+    ) -> (StatusCode, String) {
+        let response =
+            match view_handler(State(state.clone()), file_query(token, file, false)).await {
+                Ok(response) => response,
+                Err(error) => error.into_response(),
+            };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    /// A shared folder holding `clip.mp4`, `notes.txt` and `sub/song.mp3`, beside a secret file
+    /// outside it that a symlink inside points at
+    fn shared_folder() -> (tempfile::TempDir, PathBuf) {
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::write(outer.path().join("secret.txt"), b"secret").unwrap();
+        let root = outer.path().join("shared");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("clip.mp4"), b"video").unwrap();
+        std::fs::write(root.join("notes.txt"), b"notes").unwrap();
+        std::fs::write(root.join("sub/song.mp3"), b"song").unwrap();
+        std::os::unix::fs::symlink(outer.path().join("secret.txt"), root.join("leak.mp4")).unwrap();
+        (outer, root)
+    }
+
+    #[tokio::test]
+    async fn folder_view_lists_files_and_previews_the_picked_one() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let (_outer, root) = shared_folder();
+        let token = generate_token_with_options(&state.config, &root, 3600, None, None)
+            .await
+            .unwrap();
+
+        let (status, body) = view_in_folder(&state, &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("shared.zip"));
+        assert!(body.contains("3 files"));
+        assert!(body.contains("&#38;file=clip.mp4\">clip.mp4</a>"));
+        assert!(body.contains("&#38;file=sub%2Fsong.mp3\">sub/song.mp3</a>"));
+        // Other files can be downloaded but not previewed
+        assert!(body.contains("<span class=\"name\">notes.txt</span>"));
+        assert!(body.contains("download?token="));
+        // Symlinks are left out, as they are from the ZIP
+        assert!(!body.contains("leak.mp4"));
+        // Nothing is picked yet
+        assert!(!body.contains("<video"));
+
+        let (status, body) = view_in_folder(&state, &token, Some("sub/song.mp3")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<li class=\"selected\">"));
+        assert!(body.contains("<audio src=\"download?token="));
+        assert!(body.contains("&#38;file=sub%2Fsong.mp3&#38;inline=true"));
+
+        let response = download_in_folder(&state, &token, "sub/song.mp3", true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header(&response, header::CONTENT_TYPE), "audio/mpeg");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"song");
+    }
+
+    #[tokio::test]
+    async fn folder_files_cannot_escape_the_folder() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let (_outer, root) = shared_folder();
+        let token = generate_token_with_options(&state.config, &root, 3600, None, None)
+            .await
+            .unwrap();
+        let secret = root.parent().unwrap().join("secret.txt");
+        let secret = secret.to_str().unwrap();
+
+        for bad in [
+            "../secret.txt",
+            "sub/../../secret.txt",
+            secret,
+            "leak.mp4",
+            "./clip.mp4",
+            "sub",
+            "",
+            "missing.mp4",
+        ] {
+            let response = download_in_folder(&state, &token, bad, false).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "download {:?}",
+                bad
+            );
+            let (status, _) = view_in_folder(&state, &token, Some(bad)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "view {:?}", bad);
+        }
+
+        // `file` means nothing to a token for a single file
+        let file_token =
+            generate_token_with_options(&state.config, &root.join("clip.mp4"), 3600, None, None)
+                .await
+                .unwrap();
+        let response = download_in_folder(&state, &file_token, "clip.mp4", false).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            view_in_folder(&state, &file_token, Some("clip.mp4"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn limited_folder_tokens_list_files_without_links() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let (_outer, root) = shared_folder();
+        let token = generate_token_with_options(&state.config, &root, 3600, Some(1), None)
+            .await
+            .unwrap();
+
+        let (status, body) = view_in_folder(&state, &token, Some("clip.mp4")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<span class=\"name\">clip.mp4</span>"));
+        assert!(!body.contains("file=clip.mp4"));
+        assert!(!body.contains("<video"));
     }
 
     #[tokio::test]
