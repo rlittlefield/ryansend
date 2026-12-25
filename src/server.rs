@@ -1939,6 +1939,9 @@ mod download_token_tests {
         assert!(body.contains("id=\"show\""));
         assert!(body.contains("Play video"));
         assert!(body.contains("<template id=\"media\">"));
+        // Without JS, a player that loads nothing until played stands in for the button
+        assert!(body.contains("<noscript>"));
+        assert!(body.contains("preload=\"none\""));
     }
 
     fn file_query(token: &str, file: Option<&str>, inline: bool) -> Query<DownloadQuery> {

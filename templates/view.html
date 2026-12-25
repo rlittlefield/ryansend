@@ -170,6 +170,13 @@
                 overflow-wrap: anywhere;
             }
         </style>
+        <noscript>
+            <style>
+                #show {
+                    display: none;
+                }
+            </style>
+        </noscript>
         <script>
             // Set up before the media starts loading. Media errors don't bubble, so capture them.
             document.addEventListener(
@@ -201,6 +208,16 @@
         {% endif %}
         {% if !p.auto %}
         </template>
+        <noscript>
+            {# Without JS the button can't work: offer a player that loads nothing until played #}
+            {% if p.kind == "image" %}
+            <a class="btn btn-outline" href="{{ p.src }}">View image</a>
+            {% else if p.kind == "video" %}
+            <video src="{{ p.src }}" controls playsinline preload="none"></video>
+            {% else %}
+            <audio src="{{ p.src }}" controls preload="none"></audio>
+            {% endif %}
+        </noscript>
         {% endif %}
         <p id="unsupported" class="note" hidden>
             Your browser can't show this file. Use the download link above.
