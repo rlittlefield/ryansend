@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use askama::Template;
 
 use crate::auth;
 use axum::{
@@ -6,7 +7,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware,
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::get,
     Router,
 };
@@ -130,6 +131,148 @@ pub struct AppState {
 #[derive(Deserialize)]
 pub struct DownloadQuery {
     token: String,
+    /// Set by the preview page: serve a previewable file with its real type, to show in the page
+    #[serde(default)]
+    inline: bool,
+}
+
+/// Files up to this size show their preview as the page loads; larger ones wait for a click.
+const AUTO_PREVIEW_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+/// What a browser can show of a file, and the MIME type to serve it with, by extension.
+/// SVG and HTML are left out on purpose: served inline from this origin they could run script.
+fn preview_type(path: &FsPath) -> Option<(&'static str, &'static str)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "png" => ("image", "image/png"),
+        "gif" => ("image", "image/gif"),
+        "webp" => ("image", "image/webp"),
+        "avif" => ("image", "image/avif"),
+        "bmp" => ("image", "image/bmp"),
+        "mp4" | "m4v" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mov" => ("video", "video/quicktime"),
+        "mkv" => ("video", "video/x-matroska"),
+        "ogv" => ("video", "video/ogg"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "m4a" => ("audio", "audio/mp4"),
+        "aac" => ("audio", "audio/aac"),
+        "ogg" | "oga" | "opus" => ("audio", "audio/ogg"),
+        "wav" => ("audio", "audio/wav"),
+        "flac" => ("audio", "audio/flac"),
+        _ => return None,
+    })
+}
+
+#[derive(Template)]
+#[template(path = "view.html")]
+struct ViewTemplate {
+    file_name: String,
+    size_display: Option<String>,
+    download_url: String,
+    preview: Option<Preview>,
+}
+
+struct Preview {
+    /// "image", "video" or "audio"
+    kind: &'static str,
+    src: String,
+    /// Show it as the page loads, rather than behind a View or Play button
+    auto: bool,
+}
+
+/// A page with a download link and, for images, video and audio, a preview the browser plays.
+/// Viewing the page doesn't count as a use of the token; downloading does.
+pub async fn view_handler(
+    State(state): State<AppState>,
+    Query(params): Query<DownloadQuery>,
+) -> AppResult<Response> {
+    let claims = verify_token_and_get_claims(&state.config.secret_key, &params.token)
+        .await
+        .map_err(|e| {
+            warn!("Token verification failed: {}", e);
+            AppError::not_found(anyhow::anyhow!("Token verification failed"))
+        })?;
+
+    if let Some(max_uses) = claims.max_uses {
+        let tracker = state.download_tracker.lock().await;
+        if tracker.get(&claims.id).unwrap_or_default() >= max_uses {
+            return Err(AppError::not_found(anyhow::anyhow!(
+                "Token has exceeded maximum uses"
+            )));
+        }
+    }
+
+    // Relative, so the links work under whatever host and path prefix served this page
+    let download_url = format!("download?token={}", urlencoding::encode(&params.token));
+
+    let page = match claims.source {
+        // Tunnel streams can't seek, and a second request replaces the first, so no preview
+        TokenSource::Tunnel => {
+            let conn = match &state.tunnel_manager {
+                Some(manager) => manager.get_connection(&claims.id).await,
+                None => None,
+            }
+            .ok_or_else(|| {
+                AppError::not_found(anyhow::anyhow!("Tunnel connection not found for this file"))
+            })?;
+            ViewTemplate {
+                file_name: conn.file_info.name.clone(),
+                size_display: Some(crate::admin::format_file_size(conn.file_info.size)),
+                download_url,
+                preview: None,
+            }
+        }
+        TokenSource::FileSystem => {
+            let path = PathBuf::from(&claims.path);
+            let metadata = fs::metadata(&path).await.map_err(|_| {
+                warn!("File not found: {}", claims.path);
+                AppError::not_found(anyhow::anyhow!("File not found: {}", claims.path))
+            })?;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "download".to_string());
+            if metadata.is_dir() {
+                ViewTemplate {
+                    file_name: format!("{}.zip", name),
+                    size_display: None,
+                    download_url,
+                    preview: None,
+                }
+            } else {
+                // A limited token would spend a use on every range request a player makes
+                let preview = match claims.max_uses {
+                    Some(_) => None,
+                    None => preview_type(&path).map(|(kind, _)| Preview {
+                        kind,
+                        src: format!("{}&inline=true", download_url),
+                        auto: metadata.len() <= AUTO_PREVIEW_MAX_BYTES,
+                    }),
+                };
+                ViewTemplate {
+                    file_name: name,
+                    size_display: Some(crate::admin::format_file_size(metadata.len())),
+                    download_url,
+                    preview,
+                }
+            }
+        }
+    };
+
+    let html = page
+        .render()
+        .map_err(|e| anyhow::anyhow!("Failed to render view page: {}", e))?;
+    // The page URL carries the token
+    Ok((
+        [(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        )],
+        Html(html),
+    )
+        .into_response())
 }
 
 /// Handle ACME HTTP-01 challenge requests
@@ -832,6 +975,13 @@ pub async fn download_handler(
         .and_then(|name| name.to_str())
         .unwrap_or("download");
 
+    // The preview page asks for its media inline, and never for limited tokens
+    let inline_type = if params.inline && claims.max_uses.is_none() {
+        preview_type(&path).map(|(_, mime)| mime)
+    } else {
+        None
+    };
+
     // Get file size for logging and content-length header
     let file_size = file
         .metadata()
@@ -930,13 +1080,29 @@ pub async fn download_handler(
     let response_headers = response.headers_mut();
     response_headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
+        HeaderValue::from_static(inline_type.unwrap_or("application/octet-stream")),
     );
+    let disposition = if inline_type.is_some() {
+        "inline"
+    } else {
+        "attachment"
+    };
     response_headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", file_name))
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+        HeaderValue::from_str(&format!("{}; filename=\"{}\"", disposition, file_name))
+            .unwrap_or_else(|_| HeaderValue::from_static(disposition)),
     );
+    if inline_type.is_some() {
+        // Keep the browser to the type we chose, and give the file no powers if opened directly
+        response_headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        response_headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        );
+    }
     response_headers.insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&content_length.to_string())
@@ -981,6 +1147,7 @@ pub async fn run_server(
 
     let app = Router::new()
         .route("/download", get(download_handler))
+        .route("/view", get(view_handler))
         .route(
             "/.well-known/acme-challenge/{token}",
             get(acme_challenge_handler),
@@ -1293,6 +1460,7 @@ mod download_token_tests {
     async fn download_status(state: &AppState, token: &str) -> StatusCode {
         let query = Query(DownloadQuery {
             token: token.to_string(),
+            inline: false,
         });
         match download_handler(State(state.clone()), HeaderMap::new(), query).await {
             Ok(response) => response.status(),
@@ -1369,5 +1537,170 @@ mod download_token_tests {
 
         // Each token counts its own uses
         assert_eq!(download_status(&state, &other).await, StatusCode::OK);
+    }
+
+    fn named_file(name: &str, contents: &[u8]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), contents).unwrap();
+        dir
+    }
+
+    async fn download(state: &AppState, token: &str, inline: bool) -> Response {
+        let query = Query(DownloadQuery {
+            token: token.to_string(),
+            inline,
+        });
+        match download_handler(State(state.clone()), HeaderMap::new(), query).await {
+            Ok(response) => response,
+            Err(_) => panic!("download failed"),
+        }
+    }
+
+    async fn view_page(state: &AppState, token: &str) -> (StatusCode, String) {
+        let query = Query(DownloadQuery {
+            token: token.to_string(),
+            inline: false,
+        });
+        let response = match view_handler(State(state.clone()), query).await {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn header(response: &Response, name: header::HeaderName) -> &str {
+        response.headers()[name].to_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn inline_serves_previewable_files_with_their_type() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let dir = named_file("clip.MP4", b"not really a video");
+        let path = dir.path().join("clip.MP4");
+        let token = generate_token_with_options(&state.config, &path, 3600, None, None)
+            .await
+            .unwrap();
+
+        let inline = download(&state, &token, true).await;
+        assert_eq!(header(&inline, header::CONTENT_TYPE), "video/mp4");
+        assert!(header(&inline, header::CONTENT_DISPOSITION).starts_with("inline;"));
+        assert_eq!(header(&inline, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+        assert_eq!(header(&inline, header::CONTENT_SECURITY_POLICY), "sandbox");
+
+        let plain = download(&state, &token, false).await;
+        assert_eq!(
+            header(&plain, header::CONTENT_TYPE),
+            "application/octet-stream"
+        );
+        assert!(header(&plain, header::CONTENT_DISPOSITION).starts_with("attachment;"));
+    }
+
+    #[tokio::test]
+    async fn inline_never_serves_script_capable_or_limited_files() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let dir = named_file("x.svg", b"<svg onload='alert(1)'/>");
+        let svg =
+            generate_token_with_options(&state.config, &dir.path().join("x.svg"), 3600, None, None)
+                .await
+                .unwrap();
+        let response = download(&state, &svg, true).await;
+        assert_eq!(
+            header(&response, header::CONTENT_TYPE),
+            "application/octet-stream"
+        );
+        assert!(header(&response, header::CONTENT_DISPOSITION).starts_with("attachment;"));
+
+        let dir = named_file("a.png", b"png");
+        let limited = generate_token_with_options(
+            &state.config,
+            &dir.path().join("a.png"),
+            3600,
+            Some(5),
+            None,
+        )
+        .await
+        .unwrap();
+        let response = download(&state, &limited, true).await;
+        assert_eq!(
+            header(&response, header::CONTENT_TYPE),
+            "application/octet-stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn view_page_previews_media_without_spending_uses() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let dir = named_file("photo.jpg", b"jpeg");
+        let path = dir.path().join("photo.jpg");
+
+        let token = generate_token_with_options(&state.config, &path, 3600, None, None)
+            .await
+            .unwrap();
+        let (status, body) = view_page(&state, &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<img src=\"download?token="));
+        assert!(body.contains("&#38;inline=true"));
+        // Small files show at once, with no View button
+        assert!(!body.contains("id=\"show\""));
+
+        // A limited token gets the download link only, and viewing doesn't use it up
+        let limited = generate_token_with_options(&state.config, &path, 3600, Some(1), None)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let (status, body) = view_page(&state, &limited).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("Download"));
+            assert!(!body.contains("<img"));
+        }
+        assert_eq!(download_status(&state, &limited).await, StatusCode::OK);
+        assert_eq!(view_page(&state, &limited).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn large_media_waits_for_a_click() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie.webm");
+        // Sparse, so the test doesn't write 50 MB
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(AUTO_PREVIEW_MAX_BYTES + 1)
+            .unwrap();
+        let token = generate_token_with_options(&state.config, &path, 3600, None, None)
+            .await
+            .unwrap();
+        let (_, body) = view_page(&state, &token).await;
+        assert!(body.contains("id=\"show\""));
+        assert!(body.contains("Play video"));
+        assert!(body.contains("<template id=\"media\">"));
+    }
+
+    #[tokio::test]
+    async fn view_page_for_other_files_has_no_preview() {
+        let key = generate_secret_key().unwrap();
+        let state = test_state(&key);
+        let dir = named_file("notes.txt", b"hi");
+        let token = generate_token_with_options(
+            &state.config,
+            &dir.path().join("notes.txt"),
+            3600,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (status, body) = view_page(&state, &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("notes.txt"));
+        assert!(!body.contains("class=\"preview\""));
     }
 }

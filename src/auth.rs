@@ -139,10 +139,22 @@ pub async fn generate_token_with_options(
     Ok(token)
 }
 
+/// The public link for a file token: its download, or its preview page when `view` is set
+pub fn share_url(config: &Config, token: &str, view: bool) -> String {
+    let route = if view { "view" } else { "download" };
+    format!(
+        "{}/{}?token={}",
+        config.base_url.trim_end_matches('/'),
+        route,
+        token
+    )
+}
+
 pub async fn generate_url(
     config: &Config,
     file_path: &Path,
     expires_in_seconds: u64,
+    view: bool,
 ) -> Result<String> {
     let token = generate_token(config, file_path, expires_in_seconds).await?;
 
@@ -159,12 +171,7 @@ pub async fn generate_url(
         note_info
     );
 
-    let download_url = format!(
-        "{}/download?token={}",
-        config.base_url.trim_end_matches('/'),
-        token
-    );
-    Ok(download_url)
+    Ok(share_url(config, &token, view))
 }
 
 pub async fn generate_url_with_options(
@@ -173,6 +180,7 @@ pub async fn generate_url_with_options(
     expires_in_seconds: u64,
     max_uses: Option<u32>,
     note: Option<String>,
+    view: bool,
 ) -> Result<String> {
     let token =
         generate_token_with_options(config, file_path, expires_in_seconds, max_uses, note).await?;
@@ -195,12 +203,7 @@ pub async fn generate_url_with_options(
         note_info
     );
 
-    let download_url = format!(
-        "{}/download?token={}",
-        config.base_url.trim_end_matches('/'),
-        token
-    );
-    Ok(download_url)
+    Ok(share_url(config, &token, view))
 }
 
 pub async fn verify_token_and_get_claims(secret_key: &str, token: &str) -> Result<TokenClaims> {
@@ -310,12 +313,7 @@ pub async fn generate_tunnel_url(
     let token =
         generate_tunnel_token(config, file_id, file_name, file_size, expires_in_seconds).await?;
 
-    let download_url = format!(
-        "{}/download?token={}",
-        config.base_url.trim_end_matches('/'),
-        token
-    );
-    Ok(download_url)
+    Ok(share_url(config, &token, false))
 }
 
 #[cfg(test)]

@@ -134,6 +134,17 @@
                                 <button type="submit" class="btn btn-share">
                                     Share
                                 </button>
+                                {% if !entry.is_dir %}
+                                <button
+                                    type="submit"
+                                    name="view"
+                                    value="true"
+                                    class="btn btn-share"
+                                    title="Share a page that previews images, video and audio"
+                                >
+                                    Share preview
+                                </button>
+                                {% endif %}
                             </form>
                             <form
                                 id="single-use-form-search-{{ loop.index0 }}"
@@ -261,6 +272,17 @@
                             <button type="submit" class="btn btn-share">
                                 Share
                             </button>
+                            {% if !entry.is_dir %}
+                            <button
+                                type="submit"
+                                name="view"
+                                value="true"
+                                class="btn btn-share"
+                                title="Share a page that previews images, video and audio"
+                            >
+                                Share preview
+                            </button>
+                            {% endif %}
                         </form>
                         <form
                             id="single-use-form-{{ loop.index0 }}"
