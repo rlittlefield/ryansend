@@ -72,6 +72,74 @@ struct FileBrowserTemplate {
     has_search_results: bool,
     remove_kofi: bool,
     theme_css: &'static str,
+    expiration_choices: Vec<ExpirationChoice>,
+}
+
+/// One option in the file browser's "Links expire after" menu
+struct ExpirationChoice {
+    seconds: u64,
+    label: String,
+    is_default: bool,
+}
+
+/// Expirations the file browser offers besides the configured default
+const EXPIRATION_PRESETS: [u64; 6] = [
+    3600,
+    24 * 3600,
+    7 * 24 * 3600,
+    30 * 24 * 3600,
+    90 * 24 * 3600,
+    365 * 24 * 3600,
+];
+
+/// The longest expiration a share link from the admin panel can have, unless the configured
+/// default is longer. Links can't be revoked, short of changing the secret key.
+const MAX_ADMIN_EXPIRATION_SECONDS: u64 = 365 * 24 * 3600;
+
+/// A duration in its largest whole unit, such as "7 days" or "90 minutes"
+fn format_duration(seconds: u64) -> String {
+    let (count, unit) = [(86400, "day"), (3600, "hour"), (60, "minute")]
+        .into_iter()
+        .find(|(size, _)| seconds >= *size && seconds.is_multiple_of(*size))
+        .map(|(size, unit)| (seconds / size, unit))
+        .unwrap_or((seconds, "second"));
+    format!("{} {}{}", count, unit, if count == 1 { "" } else { "s" })
+}
+
+fn expiration_choices(default_seconds: u64) -> Vec<ExpirationChoice> {
+    let mut seconds: Vec<u64> = EXPIRATION_PRESETS.to_vec();
+    if !seconds.contains(&default_seconds) {
+        seconds.push(default_seconds);
+        seconds.sort_unstable();
+    }
+    seconds
+        .into_iter()
+        .map(|s| ExpirationChoice {
+            seconds: s,
+            label: if s == default_seconds {
+                format!("{} (default)", format_duration(s))
+            } else {
+                format_duration(s)
+            },
+            is_default: s == default_seconds,
+        })
+        .collect()
+}
+
+/// The expiration for a share link: the one asked for if it's allowed, else the default
+fn share_expiration(requested: Option<u64>, default_seconds: u64) -> u64 {
+    match requested {
+        Some(s) if s > 0 && s <= MAX_ADMIN_EXPIRATION_SECONDS.max(default_seconds) => s,
+        _ => default_seconds,
+    }
+}
+
+fn admin_config_default_expiration(config: &crate::config::Config) -> u64 {
+    config
+        .admin
+        .as_ref()
+        .and_then(|a| a.default_expiration_seconds)
+        .unwrap_or(3600)
 }
 
 #[derive(Template)]
@@ -154,6 +222,8 @@ struct AdminDownloadQuery {
     /// Share a link to the preview page instead of the download
     #[serde(default)]
     view: bool,
+    /// Seconds until a share link expires, chosen in the file browser
+    expires_in: Option<u64>,
 }
 
 async fn admin_auth_middleware(
@@ -452,6 +522,7 @@ async fn admin_files_handler(
         has_search_results,
         remove_kofi: state.config.remove_kofi,
         theme_css: get_theme_css(&theme),
+        expiration_choices: expiration_choices(admin_config_default_expiration(&state.config)),
     };
 
     let html = template
@@ -696,7 +767,10 @@ async fn admin_share_handler(
     }
 
     // Generate share URL
-    let exp_seconds = admin_config.default_expiration_seconds.unwrap_or(3600);
+    let exp_seconds = share_expiration(
+        query.expires_in,
+        admin_config.default_expiration_seconds.unwrap_or(3600),
+    );
     let share_url = match generate_url_with_options(
         &state.config,
         &file_path,
@@ -758,7 +832,10 @@ async fn admin_single_use_download_handler(
     }
 
     // Generate single-use URL (with max_uses=1)
-    let exp_seconds = admin_config.default_expiration_seconds.unwrap_or(3600);
+    let exp_seconds = share_expiration(
+        query.expires_in,
+        admin_config.default_expiration_seconds.unwrap_or(3600),
+    );
     let share_url = match generate_url_with_options(
         &state.config,
         &file_path,
@@ -1743,6 +1820,7 @@ mod tests {
             has_search_results: false,
             remove_kofi: false, // Ko-fi link should be visible
             theme_css: LIGHT_THEME_CSS,
+            expiration_choices: expiration_choices(3600),
         };
 
         let template_without_kofi = FileBrowserTemplate {
@@ -1756,6 +1834,7 @@ mod tests {
             has_search_results: false,
             remove_kofi: true, // Ko-fi link should be hidden
             theme_css: LIGHT_THEME_CSS,
+            expiration_choices: expiration_choices(3600),
         };
 
         let html_with_kofi = template_with_kofi
@@ -1776,5 +1855,43 @@ mod tests {
             !html_without_kofi.contains("ko-fi.com"),
             "Ko-fi link should be hidden when remove_kofi is true"
         );
+    }
+
+    #[test]
+    fn expiration_menu_includes_the_default() {
+        let labels = |default| {
+            expiration_choices(default)
+                .into_iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(3600),
+            [
+                "1 hour (default)",
+                "1 day",
+                "7 days",
+                "30 days",
+                "90 days",
+                "365 days"
+            ]
+        );
+        // A default that isn't a preset gets its own entry, in order
+        assert_eq!(labels(5400)[1], "90 minutes (default)");
+        assert_eq!(labels(7200)[1], "2 hours (default)");
+        assert_eq!(labels(45)[0], "45 seconds (default)");
+    }
+
+    #[test]
+    fn share_expiration_is_bounded() {
+        let year = 365 * 24 * 3600;
+        assert_eq!(share_expiration(None, 3600), 3600);
+        assert_eq!(share_expiration(Some(86400), 3600), 86400);
+        assert_eq!(share_expiration(Some(year), 3600), year);
+        assert_eq!(share_expiration(Some(year + 1), 3600), 3600);
+        assert_eq!(share_expiration(Some(0), 3600), 3600);
+        assert_eq!(share_expiration(Some(u64::MAX), 3600), 3600);
+        // A configured default longer than a year stays allowed
+        assert_eq!(share_expiration(Some(2 * year), 2 * year), 2 * year);
     }
 }
