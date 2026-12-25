@@ -102,8 +102,72 @@
             .preview audio {
                 width: 100%;
             }
-            .unsupported {
+            .note {
                 color: var(--muted);
+            }
+            .files {
+                margin-top: 1.5rem;
+            }
+            .files .note {
+                margin: 0 0 0.5rem;
+                font-size: 0.9rem;
+            }
+            .file-list {
+                position: relative;
+                list-style: none;
+                margin: 0;
+                padding: 0;
+                max-height: 18rem;
+                overflow-y: auto;
+                border: 1px solid var(--border);
+                border-radius: 4px;
+            }
+            .file-list li {
+                display: flex;
+                align-items: baseline;
+                gap: 1rem;
+                padding: 0.5rem 0.75rem;
+                border-top: 1px solid var(--border);
+            }
+            .file-list li:first-child {
+                border-top: 0;
+            }
+            .file-list li.selected {
+                background: color-mix(in srgb, var(--accent) 14%, transparent);
+            }
+            .file-list .name {
+                flex: 1;
+                overflow-wrap: anywhere;
+            }
+            .file-list a {
+                color: var(--accent);
+                text-decoration: none;
+            }
+            .file-list a:hover {
+                text-decoration: underline;
+            }
+            .file-list .size,
+            .file-list .get {
+                font-size: 0.85rem;
+                white-space: nowrap;
+            }
+            .file-list .size {
+                color: var(--muted);
+                margin: 0;
+            }
+            .selected-head {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                justify-content: space-between;
+                gap: 1rem;
+                margin-bottom: 1rem;
+                text-align: left;
+            }
+            h2 {
+                font-size: 1.1rem;
+                margin: 0;
+                overflow-wrap: anywhere;
             }
         </style>
         <script>
@@ -121,6 +185,27 @@
         </script>
     </head>
     <body>
+        {% macro player(p) %}
+        {% if !p.auto %}
+        <button type="button" id="show" class="btn btn-outline">
+            {% if p.kind == "image" %}View image{% else %}Play {{ p.kind }}{% endif %}
+        </button>
+        <template id="media">
+        {% endif %}
+        {% if p.kind == "image" %}
+        <img src="{{ p.src }}" alt="{{ p.name }}" />
+        {% else if p.kind == "video" %}
+        <video src="{{ p.src }}" controls playsinline preload="metadata"{% if !p.auto %} autoplay{% endif %}></video>
+        {% else %}
+        <audio src="{{ p.src }}" controls preload="metadata"{% if !p.auto %} autoplay{% endif %}></audio>
+        {% endif %}
+        {% if !p.auto %}
+        </template>
+        {% endif %}
+        <p id="unsupported" class="note" hidden>
+            Your browser can't show this file. Use the download link above.
+        </p>
+        {% endmacro %}
         <main>
             <header>
                 <div>
@@ -129,40 +214,70 @@
                     <p class="size">{{ size }}</p>
                     {% endif %}
                 </div>
-                <a class="btn" href="{{ download_url }}">Download</a>
+                <a class="btn" href="{{ download_url }}">{% if folder.is_some() %}Download all{% else %}Download{% endif %}</a>
             </header>
             {% if let Some(p) = preview %}
             <div class="preview">
-                {% if !p.auto %}
-                <button type="button" id="show" class="btn btn-outline">
-                    {% if p.kind == "image" %}View image{% else %}Play {{ p.kind }}{% endif %}
-                </button>
-                <template id="media">
-                {% endif %}
-                {% if p.kind == "image" %}
-                <img src="{{ p.src }}" alt="{{ file_name }}" />
-                {% else if p.kind == "video" %}
-                <video src="{{ p.src }}" controls playsinline preload="metadata"{% if !p.auto %} autoplay{% endif %}></video>
-                {% else %}
-                <audio src="{{ p.src }}" controls preload="metadata"{% if !p.auto %} autoplay{% endif %}></audio>
-                {% endif %}
-                {% if !p.auto %}
-                </template>
-                {% endif %}
-                <p id="unsupported" class="unsupported" hidden>
-                    Your browser can't show this file. Use the download link above.
-                </p>
+                {% call player(p) %}{% endcall %}
             </div>
-            <script>
-                var show = document.getElementById("show");
-                if (show) {
-                    show.addEventListener("click", function () {
-                        var media = document.getElementById("media");
-                        show.replaceWith(media.content.cloneNode(true));
-                    });
-                }
-            </script>
+            {% endif %}
+            {% if let Some(f) = folder %}
+            <section class="files">
+                {% if f.entries.is_empty() %}
+                <p class="note">This folder is empty.</p>
+                {% else %}
+                <p class="note">
+                    {% if f.truncated %}Showing the first {{ f.entries.len() }} files. Download all to get the rest.{% else %}{{ f.entries.len() }} file{% if f.entries.len() != 1 %}s{% endif %}{% endif %}
+                </p>
+                <ul class="file-list" id="file-list">
+                    {% for e in f.entries %}
+                    <li{% if e.selected %} class="selected"{% endif %}>
+                        {% if let Some(url) = e.view_url %}
+                        <a class="name" href="{{ url }}">{{ e.name }}</a>
+                        {% else %}
+                        <span class="name">{{ e.name }}</span>
+                        {% endif %}
+                        <span class="size">{{ e.size_display }}</span>
+                        {% if let Some(url) = e.download_url %}
+                        <a class="get" href="{{ url }}" title="Download {{ e.name }}">Download</a>
+                        {% endif %}
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% endif %}
+            </section>
+            {% if let Some(sel) = f.selected %}
+            <section class="preview">
+                <div class="selected-head">
+                    <div>
+                        <h2>{{ sel.name }}</h2>
+                        <p class="size">{{ sel.size_display }}</p>
+                    </div>
+                    <a class="btn btn-outline" href="{{ sel.download_url }}">Download</a>
+                </div>
+                {% if let Some(p) = sel.preview %}
+                {% call player(p) %}{% endcall %}
+                {% else %}
+                <p class="note">No preview for this file type.</p>
+                {% endif %}
+            </section>
+            {% endif %}
             {% endif %}
         </main>
+        <script>
+            var show = document.getElementById("show");
+            if (show) {
+                show.addEventListener("click", function () {
+                    var media = document.getElementById("media");
+                    show.replaceWith(media.content.cloneNode(true));
+                });
+            }
+            // Keep the picked file in sight in a long list
+            var list = document.getElementById("file-list");
+            var picked = list && list.querySelector(".selected");
+            if (picked) {
+                list.scrollTop = picked.offsetTop - list.clientHeight / 3;
+            }
+        </script>
     </body>
 </html>
