@@ -54,6 +54,16 @@
                 />
                 <button type="submit" class="search-btn">Search</button>
             </form>
+            <div class="expiry-row">
+                <label for="expiresIn">Share links expire after</label>
+                <select id="expiresIn" class="expiry-select">
+                    {% for choice in expiration_choices %}
+                    <option value="{{ choice.seconds }}"{% if choice.is_default %} selected{% endif %}>
+                        {{ choice.label }}
+                    </option>
+                    {% endfor %}
+                </select>
+            </div>
         </div>
 
         <script type="text/javascript">
@@ -313,6 +323,35 @@
             {% endfor %} {% endif %}
         </div>
         <script>
+            // Share and Single-use links get the chosen expiration. The choice lasts for this
+            // tab's session, so browsing folders keeps it but a forgotten long one doesn't stick.
+            (function () {
+                var select = document.getElementById("expiresIn");
+                var saved = sessionStorage.getItem("ryansend.expiresIn");
+                for (var i = 0; i < select.options.length; i++) {
+                    if (select.options[i].value === saved) {
+                        select.value = saved;
+                    }
+                }
+                select.addEventListener("change", function () {
+                    sessionStorage.setItem("ryansend.expiresIn", select.value);
+                });
+                document.addEventListener("submit", function (event) {
+                    var form = event.target;
+                    var action = form.getAttribute("action");
+                    if (action !== "/admin/share" && action !== "/admin/single-use") {
+                        return;
+                    }
+                    var input = form.querySelector('input[name="expires_in"]');
+                    if (!input) {
+                        input = document.createElement("input");
+                        input.type = "hidden";
+                        input.name = "expires_in";
+                        form.appendChild(input);
+                    }
+                    input.value = select.value;
+                });
+            })();
             function updateNotes(index, value) {
                 document.getElementById("download-note-" + index).value = value;
                 document.getElementById("share-note-" + index).value = value;

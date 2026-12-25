@@ -424,6 +424,29 @@ body {
 }
 
 /* Search */
+.expiry-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 0.75rem;
+    font-size: 0.9rem;
+    color: #a0a0b8;
+}
+
+.expiry-select {
+    padding: 0.4rem 0.5rem;
+    border: 1px solid #3a3a5a;
+    border-radius: 4px;
+    background-color: #0f0f23;
+    color: #e0e0e0;
+    font-size: 0.9rem;
+}
+
+.expiry-select:focus {
+    outline: none;
+    border-color: #3282b8;
+}
+
 .search-container {
     background: #16213e;
     padding: 1.5rem 2rem;

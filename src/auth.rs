@@ -82,6 +82,14 @@ fn str_claim<'a>(claims: &'a Claims, name: &str) -> Option<&'a str> {
     claims.get_claim(name).and_then(|v| v.as_str())
 }
 
+/// The time `seconds` after `now`, or an error if that is past the latest time a token can hold
+fn expiry_after(now: Timestamp, seconds: u64) -> Result<Timestamp> {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|secs| now.checked_add(SignedDuration::from_secs(secs)).ok())
+        .ok_or_else(|| anyhow!("Expiration of {} seconds is too far away", seconds))
+}
+
 pub async fn generate_token(
     config: &Config,
     file_path: &Path,
@@ -103,7 +111,7 @@ pub async fn generate_token_with_options(
     }
 
     let now = Timestamp::now();
-    let exp = now + SignedDuration::from_secs(expires_in_seconds as i64);
+    let exp = expiry_after(now, expires_in_seconds)?;
 
     // Generate unique 8-byte (16 character hex) ID
     let mut id_bytes = [0u8; 8];
@@ -269,7 +277,7 @@ pub async fn generate_tunnel_token(
     expires_in_seconds: u64,
 ) -> Result<String> {
     let now = Timestamp::now();
-    let exp = now + SignedDuration::from_secs(expires_in_seconds as i64);
+    let exp = expiry_after(now, expires_in_seconds)?;
 
     let claims = TokenClaims {
         path: file_name.clone(),
@@ -550,5 +558,13 @@ pub(crate) mod tests {
                 .unwrap()
         });
         assert!(verify_token_and_get_claims(&key, &token).await.is_err());
+    }
+
+    #[test]
+    fn expiry_too_far_away_is_an_error_not_a_panic() {
+        let now = Timestamp::now();
+        assert!(expiry_after(now, 3600).is_ok());
+        assert!(expiry_after(now, u64::MAX).is_err());
+        assert!(expiry_after(now, i64::MAX as u64).is_err());
     }
 }
