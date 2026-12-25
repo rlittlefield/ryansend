@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <meta name="referrer" content="no-referrer" />
+        <title>{{ file_name }} | RyanSend</title>
+        <style>
+            :root {
+                color-scheme: light dark;
+                --bg: #f8f9fa;
+                --card: #ffffff;
+                --text: #333333;
+                --muted: #6c757d;
+                --accent: #007bff;
+                --accent-hover: #0056b3;
+                --border: #dee2e6;
+            }
+            @media (prefers-color-scheme: dark) {
+                :root {
+                    --bg: #16181b;
+                    --card: #212429;
+                    --text: #e6e6e6;
+                    --muted: #9aa0a6;
+                    --accent: #3d8bfd;
+                    --accent-hover: #6ea8fe;
+                    --border: #343a40;
+                }
+            }
+            body {
+                font-family:
+                    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+                    sans-serif;
+                background: var(--bg);
+                color: var(--text);
+                margin: 0;
+                padding: 2rem 1rem;
+            }
+            main {
+                background: var(--card);
+                border-radius: 8px;
+                box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+                max-width: 1100px;
+                margin: 0 auto;
+                padding: 1.5rem;
+            }
+            header {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                justify-content: space-between;
+                gap: 1rem;
+            }
+            h1 {
+                font-size: 1.25rem;
+                margin: 0;
+                overflow-wrap: anywhere;
+            }
+            .size {
+                color: var(--muted);
+                font-size: 0.9rem;
+                margin: 0.25rem 0 0;
+            }
+            .btn {
+                display: inline-block;
+                background: var(--accent);
+                color: #fff;
+                border: 0;
+                border-radius: 4px;
+                padding: 0.75rem 1.5rem;
+                font: inherit;
+                font-weight: 500;
+                text-decoration: none;
+                cursor: pointer;
+            }
+            .btn:hover {
+                background: var(--accent-hover);
+            }
+            .btn-outline {
+                background: transparent;
+                color: var(--accent);
+                border: 1px solid var(--accent);
+            }
+            .btn-outline:hover {
+                background: transparent;
+                color: var(--accent-hover);
+                border-color: var(--accent-hover);
+            }
+            .preview {
+                margin-top: 1.5rem;
+                padding-top: 1.5rem;
+                border-top: 1px solid var(--border);
+                text-align: center;
+            }
+            .preview img,
+            .preview video {
+                display: block;
+                max-width: 100%;
+                max-height: 80vh;
+                margin: 0 auto;
+            }
+            .preview audio {
+                width: 100%;
+            }
+            .unsupported {
+                color: var(--muted);
+            }
+        </style>
+        <script>
+            // Set up before the media starts loading. Media errors don't bubble, so capture them.
+            document.addEventListener(
+                "error",
+                function (event) {
+                    if (event.target.matches("img, video, audio")) {
+                        event.target.remove();
+                        document.getElementById("unsupported").hidden = false;
+                    }
+                },
+                true,
+            );
+        </script>
+    </head>
+    <body>
+        <main>
+            <header>
+                <div>
+                    <h1>{{ file_name }}</h1>
+                    {% if let Some(size) = size_display %}
+                    <p class="size">{{ size }}</p>
+                    {% endif %}
+                </div>
+                <a class="btn" href="{{ download_url }}">Download</a>
+            </header>
+            {% if let Some(p) = preview %}
+            <div class="preview">
+                {% if !p.auto %}
+                <button type="button" id="show" class="btn btn-outline">
+                    {% if p.kind == "image" %}View image{% else %}Play {{ p.kind }}{% endif %}
+                </button>
+                <template id="media">
+                {% endif %}
+                {% if p.kind == "image" %}
+                <img src="{{ p.src }}" alt="{{ file_name }}" />
+                {% else if p.kind == "video" %}
+                <video src="{{ p.src }}" controls playsinline preload="metadata"{% if !p.auto %} autoplay{% endif %}></video>
+                {% else %}
+                <audio src="{{ p.src }}" controls preload="metadata"{% if !p.auto %} autoplay{% endif %}></audio>
+                {% endif %}
+                {% if !p.auto %}
+                </template>
+                {% endif %}
+                <p id="unsupported" class="unsupported" hidden>
+                    Your browser can't show this file. Use the download link above.
+                </p>
+            </div>
+            <script>
+                var show = document.getElementById("show");
+                if (show) {
+                    show.addEventListener("click", function () {
+                        var media = document.getElementById("media");
+                        show.replaceWith(media.content.cloneNode(true));
+                    });
+                }
+            </script>
+            {% endif %}
+        </main>
+    </body>
+</html>

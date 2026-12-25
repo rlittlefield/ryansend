@@ -18,6 +18,8 @@ ryansend has a single executable file, that runs in three modes:
 
 `ryansend share` generates a unique url with a cryptographic, automatically expiring token. Just pass the path to the file you want to share. The path is embedded into the token, which has the fun property of allowing ryansend to work without a database! By default, urls expire after one hour.
 
+Add `--view` to `ryansend share` (or use **Share preview** in the admin panel) to link to a page instead of a direct download. It has a download button, and for images, video and audio a preview that plays in the browser with no plugins. Files up to 50MB show the preview as the page loads; bigger ones wait for a View or Play button. Single-use links and tunnel transfers show only the download button.
+
 `ryansend send` lets you securely share files from **any computer** that can reach your ryansend server. No port forwarding, HTTPS setup, or network configuration needed on your computer, just the server! The file is streamed through your server in real-time when someone downloads it. Keep the terminal open while sharing.
 
 **Note:** The `send` command does not require a `config.yaml` file! Just provide:

@@ -51,6 +51,11 @@ enum Commands {
         path: PathBuf,
         #[arg(long, default_value = "3600")]
         expires_in: u64, // seconds, default 1 hour
+        #[arg(
+            long,
+            help = "Link to a page that previews images, video and audio, with a download link"
+        )]
+        view: bool,
     },
     Send {
         path: PathBuf,
@@ -217,7 +222,11 @@ async fn main() -> Result<()> {
                 // Loop continues and servers restart
             }
         }
-        Commands::Share { path, expires_in } => {
+        Commands::Share {
+            path,
+            expires_in,
+            view,
+        } => {
             let config = load_config().await?;
             log::debug!(
                 "Loaded config - base_url: {}, port: {}",
@@ -225,7 +234,7 @@ async fn main() -> Result<()> {
                 config.port
             );
 
-            match generate_url(&config, &path, expires_in).await {
+            match generate_url(&config, &path, expires_in, view).await {
                 Ok(download_url) => {
                     println!("Share URL: {}", download_url);
                     println!("Token expires in {} seconds", expires_in);

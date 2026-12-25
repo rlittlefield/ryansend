@@ -151,6 +151,9 @@ struct FilesQuery {
 struct AdminDownloadQuery {
     path: String,
     note: Option<String>,
+    /// Share a link to the preview page instead of the download
+    #[serde(default)]
+    view: bool,
 }
 
 async fn admin_auth_middleware(
@@ -285,7 +288,7 @@ async fn admin_login_handler(
     (cookies, axum::response::Redirect::to("/admin/files")).into_response()
 }
 
-fn format_file_size(size: u64) -> String {
+pub(crate) fn format_file_size(size: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut size = size as f64;
     let mut unit_index = 0;
@@ -700,6 +703,7 @@ async fn admin_share_handler(
         exp_seconds,
         None,
         query.note.clone(),
+        query.view,
     )
     .await
     {
@@ -761,6 +765,8 @@ async fn admin_single_use_download_handler(
         exp_seconds,
         Some(1),
         query.note.clone(),
+        // Single-use links never preview: each range request would spend a use
+        false,
     )
     .await
     {
