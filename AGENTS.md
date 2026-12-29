@@ -26,35 +26,9 @@ cargo deny check                         # license/advisory/source checks (CI)
 Before finishing a change, run `cargo fmt --all -- --check`, both clippy commands, and
 `cargo test`. CI treats every clippy warning as an error.
 
-## Code layout
-
-- `src/main.rs`: CLI entry point (`clap`), subcommands `init`, `start`, `share`, `send`,
-  `set-password`. The crate has `#![forbid(unsafe_code)]`. Do not add unsafe code.
-  `ReloadSignal` is broadcast to reload server state.
-- `src/config.rs`: `Config` struct, `config.yaml` load/init/save, environment variable
-  fallbacks (`load_config_or_env`), admin settings, tunnel secret hashing/verification,
-  Argon2 password hashing.
-- `src/auth.rs`: PASETO v4 token generation and verification for share, admin, and tunnel
-  tokens, expiry handling, URL generation, password verification.
-- `src/server.rs`: main Axum server and `AppState`, download and `--view` handlers, folder
-  listing, preview selection, streaming ZIP downloads (with ZIP64), HTTP range requests,
-  tunnel endpoints, ACME challenge handling.
-- `src/admin.rs`: admin panel (Axum handlers plus Askama templates), login/session handling,
-  file browser and search, file downloads, setup flow, tunnel secret management, default
-  share expiration.
-- `src/tls.rs`: rustls crypto provider setup, certificate parsing/storage, self-signed
-  fallback certs, Let's Encrypt/ACME issuance, renewal task.
-- `src/tunnel.rs`: `TunnelManager` and `TunnelClient` used by `ryansend send` to stream
-  files through the server without port forwarding.
-- `src/rate_limit.rs`: `governor`-based rate limiting for admin login.
-- `src/error.rs`: `AppError` plus HTML error responses (`error_401`, `error_404`, `error_500`),
-  with separate responses for admin routes.
-- `src/logging_middleware.rs`: request logging middleware.
-- `templates/`: Askama HTML templates and the admin CSS themes (`light-theme.css`,
-  `dark-theme.css`).
-
 ## Conventions and gotchas
 
+- Do not use unsafe code. The crate has `#![forbid(unsafe_code)]` in `src/main.rs`.
 - `config.yaml` contains the signing secret, admin password hash, and tunnel secrets. It is
   gitignored and may exist locally. Never read, print, log, or commit its secret values,
   and do not delete or overwrite it.
