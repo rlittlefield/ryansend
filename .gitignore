@@ -8,3 +8,6 @@ licenses.html
 /data
 
 __pycache__/
+
+# Amp orb portal files
+.amp/portals/*

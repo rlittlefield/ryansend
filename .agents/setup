@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb: installs the pinned Rust toolchain from
+# rust-toolchain.toml, fetches crates from Cargo.lock, and prebuilds the debug
+# test and clippy artifacts so the first cargo command in a thread is fast.
+# Idempotent: a warm orb (stale snapshot) only rebuilds what changed.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() {
+  local name="$1"
+  shift
+  echo "==> $name"
+  local start=$SECONDS
+  "$@"
+  echo "<== $name ($((SECONDS - start))s)"
+}
+
+export CARGO_HOME="$HOME/.cargo"
+export RUSTUP_HOME="$HOME/.rustup"
+export PATH="$CARGO_HOME/bin:$PATH"
+export CARGO_TERM_COLOR=never
+
+install_rustup() {
+  if command -v rustup >/dev/null 2>&1; then
+    echo "rustup already installed"
+    return
+  fi
+  # Minimal profile: rust-toolchain.toml adds clippy and rustfmt itself.
+  curl --proto '=https' --tlsv1.2 -sSf --compressed https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+}
+
+persist_path() {
+  # Amp keeps PATH directories that shell profiles add.
+  local line='export PATH="$HOME/.cargo/bin:$PATH"'
+  local file
+  # Login bash reads ~/.bash_profile and skips ~/.profile when it exists.
+  for file in "$HOME/.bash_profile" "$HOME/.profile" "$HOME/.bashrc"; do
+    grep -Fqx "$line" "$file" 2>/dev/null || echo "$line" >>"$file"
+  done
+}
+
+install_toolchain() {
+  # Installs the channel and components pinned in rust-toolchain.toml.
+  rustup show active-toolchain || rustup toolchain install
+  rustc --version
+  cargo clippy --version
+  cargo fmt --version
+}
+
+step "Install rustup" install_rustup
+step "Persist cargo PATH" persist_path
+step "Install pinned toolchain" install_toolchain
+step "Fetch crates" cargo fetch --locked
+step "Build tests" cargo test --locked --no-run
+step "Build clippy artifacts" cargo clippy --locked --all-targets --all-features
