@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb: installs the Rust toolchain pinned in
+# rust-toolchain.toml and prebuilds the crate so the first build, test, or
+# server start in a thread is incremental.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+step() {
+  printf '\n==> %s\n' "$1"
+  SECONDS=0
+}
+done_step() {
+  printf '    (%ss)\n' "$SECONDS"
+}
+
+step "Installing rustup"
+if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+  # The minimal profile skips docs; rust-toolchain.toml adds clippy and rustfmt.
+  curl --proto '=https' --tlsv1.2 -sSf --compressed https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+fi
+# Put ~/.cargo/bin on PATH for Amp's login shells and services, which read
+# ~/.bash_profile. Amp keeps this PATH entry in the project snapshot.
+if ! grep -Fq '.cargo/bin' "$HOME/.bash_profile" 2>/dev/null; then
+  printf '\nexport PATH="$HOME/.cargo/bin:$PATH"\n' >> "$HOME/.bash_profile"
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+done_step
+
+step "Installing the pinned toolchain from rust-toolchain.toml"
+# rustup >= 1.28 no longer installs the active toolchain implicitly.
+rustup toolchain install
+done_step
+
+step "Fetching crates"
+cargo fetch --locked
+done_step
+
+step "Building the crate and its tests"
+cargo build --locked --all-targets
+done_step
