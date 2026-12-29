@@ -67,8 +67,11 @@ git ls-files -z --cached --others --exclude-standard \
 
 Send that directory with
 `vmpal_send_files({ vm: "ryansend-dev", paths: ["$SCRATCH/ryansend-src"] })`. In Agent OS it
-lands in `/root/ryansend-src`. Re-send fresh source before each build because the copy in
-the VM can be stale.
+lands in `/root/ryansend-src`. The send runs asynchronously, so verify the directory exists
+with `vmpal_exec` before building. Remove the previous copy first
+(`rm -rf /root/ryansend-src`) because `vmpal_send_files` does not overwrite an existing
+directory, it creates `ryansend-src 2`. Re-send fresh source before each build because the
+copy in the VM can be stale.
 
 Never `cat` `config.yaml`, even "redacted". On macOS, BSD `sed` has no `\|`, so redaction
 snippets like `sed 's/\(a\|b\)/'` silently do nothing.
@@ -84,32 +87,36 @@ snippets like `sed 's/\(a\|b\)/'` silently do nothing.
 
 - The image ships Rust 1.99 while `rust-toolchain.toml` pins 1.100.1. rustup installs the
   pinned toolchain on the first `cargo` call.
-- For long commands pass `waitSeconds: 30`. They return a `jobId`, then poll
-  `vmpal_exec_result` with `stdoutOffset` and `stderrOffset`. A clean first `cargo test`
-  took about 3 minutes with 6 CPUs.
+- For long commands pass `waitSeconds: 30` and a generous `timeoutSeconds` (for example
+  900), because `vmpal_exec` stops a command after its timeout (default 30 seconds). It
+  returns a `jobId`, then poll `vmpal_exec_result` with `stdoutOffset` and `stderrOffset`.
+  A clean first `cargo test` took about 3 minutes with 6 CPUs.
 - Never run `pkill -f 'ryansend start'` inside a shell command that contains that string,
   because it kills the shell running the job. Capture the PID and `kill $P` instead.
 
 ### Run the server and test it
 
-Build and start the server for a bounded time, then probe it from this Mac:
+Use a throwaway `config.yaml` in `/root/run` with domain `ryansend-test.local` instead of
+the real config. The server reads `config.yaml` from its working directory, or from
+`RYANSEND_CONFIG_FILE` if set.
 
-```sh
-/bin/sh -c 'export PATH=/usr/local/cargo/bin:$PATH && cd /root/ryansend-src && cargo build && exec timeout 25 ./target/debug/ryansend start > run.log 2>&1'
+```yaml
+base_url: https://ryansend-test.local:8443
+port: 3000
+secret_key: k4.local.<unpadded base64url of 32 random bytes>
+tls_port: 8443
+use_letsencrypt_cert: true
+lets_encrypt:
+  cert: <base64 -w0 of a PEM cert>
+  key: <base64 -w0 of a PKCS8 key>
 ```
 
-Use `waitSeconds: 0` so the command stays running. Probe `http://localhost:13000` and
-`https://localhost:18443` from the Mac. A 404 on `/` is normal for ryansend.
-
-Use a throwaway `config.yaml` in `~/run` with domain `ryansend-test.local` instead of the
-real config:
-
-- `secret_key`: `k4.local.` plus unpadded base64url of 32 random bytes:
+- `secret_key` must be `k4.local.` plus unpadded base64url of 32 random bytes:
   `k4.local.$(openssl rand 32 | base64 | tr '+/' '-_' | tr -d '=\n')`
-- `tls_port: 8443`, `use_letsencrypt_cert: true`, and `lets_encrypt.cert` and
-  `lets_encrypt.key` set to `base64 -w0` of a PEM cert and PKCS8 key
-  (`openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 ...`). No `admin:` block
-  is needed for these tests.
+- Generate the test cert and key with
+  `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out cert.pem -days 1 -subj "/CN=ryansend-test.local"`.
+  Put `base64 -w0 cert.pem` and `base64 -w0 key.pem` into the YAML. No `admin:` block is
+  needed for these tests.
 - After the server saves config, it writes the cert and key as YAML folded scalars
   (`key: >-` followed by indented lines), so simple `sed` extraction misses them. This
   extractor works:
@@ -117,6 +124,15 @@ real config:
 ```sh
 awk -v k="  key:" '$0 ~ "^"k {f=1; next} f && /^    / {gsub(/ /,""); printf "%s",$0; next} {f=0}' config.yaml | base64 -d
 ```
+
+Build and start the server from `/root/run` for a bounded time, then probe it from this Mac:
+
+```sh
+/bin/sh -c 'export PATH=/usr/local/cargo/bin:$PATH && cd /root/ryansend-src && cargo build && cd /root/run && exec timeout 25 /root/ryansend-src/target/debug/ryansend start > run.log 2>&1'
+```
+
+Use `waitSeconds: 0` so the command stays running. Probe `http://localhost:13000` and
+`https://localhost:18443` from the Mac. A 404 on `/` is normal for ryansend.
 
 The renewal task runs immediately on `start`. For `.local` domains it uses Let's Encrypt
 staging, which creates a real staging account. To exercise renewal and the self-signed
