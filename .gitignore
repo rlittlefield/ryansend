@@ -11,3 +11,4 @@ __pycache__/
 
 # Amp orb portal files
 .amp/portals/*
+.amp/in/

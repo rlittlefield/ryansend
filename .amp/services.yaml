@@ -1,0 +1,20 @@
+services:
+  ryansend:
+    # The admin panel listens on the Amp-assigned $PORT behind the portal. The
+    # file server stays on 3000, so generated share links point at
+    # http://localhost:3000 and work from inside the orb.
+    # The first start writes data/config.yaml with a fresh secret key and prints
+    # a random admin password to the service log.
+    command: >-
+      mkdir -p data &&
+      RYANSEND_ADMIN_PORT="$PORT"
+      cargo run --locked -- start
+    env:
+      RYANSEND_CONFIG_FILE: data/config.yaml
+      RYANSEND_DEFAULT_ADMIN_PANEL: "true"
+      RYANSEND_BASE_URL: http://localhost:3000
+      RYANSEND_PORT: "3000"
+    portal:
+      url: /admin/login
+      title: Admin panel
+      description: The admin password is in the service log (amp orb service logs ryansend).
