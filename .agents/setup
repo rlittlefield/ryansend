@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepares a fresh Amp orb: installs the pinned Rust toolchain from
 # rust-toolchain.toml, fetches crates from Cargo.lock, and prebuilds the debug
-# test and clippy artifacts so the first cargo command in a thread is fast.
+# binary, test, and clippy artifacts so the first cargo command in a thread is fast.
 # Idempotent: a warm orb (stale snapshot) only rebuilds what changed.
 set -euo pipefail
 
@@ -53,5 +53,6 @@ step "Install rustup" install_rustup
 step "Persist cargo PATH" persist_path
 step "Install pinned toolchain" install_toolchain
 step "Fetch crates" cargo fetch --locked
+step "Build binary" cargo build --locked
 step "Build tests" cargo test --locked --no-run
 step "Build clippy artifacts" cargo clippy --locked --all-targets --all-features

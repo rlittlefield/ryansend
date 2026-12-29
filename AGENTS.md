@@ -26,6 +26,15 @@ cargo deny check                         # license/advisory/source checks (CI)
 Before finishing a change, run `cargo fmt --all -- --check`, both clippy commands, and
 `cargo test`. CI treats every clippy warning as an error.
 
+## Running in an Amp orb
+
+In an Amp orb, `.agents/setup` has already installed the pinned toolchain and prebuilt the tests
+and clippy artifacts, so run the commands above directly instead of using VMPal.
+`cargo-audit` and `cargo-deny` are not installed; CI runs them. `amp orb services ensure` starts
+the server from `.amp/services.yaml`: files on port 3000 and the admin panel behind the "Admin
+panel" portal. It keeps its throwaway config in gitignored `data/config.yaml`, never the root
+`config.yaml`. The generated admin password is in `amp orb service logs ryansend`.
+
 ## Running and testing locally with VMPal
 
 VMPal is the preferred way to run ryansend during development. It gives an isolated Linux VM
