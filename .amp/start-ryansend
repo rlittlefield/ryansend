@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Starts the dev server for .amp/services.yaml. When the project secret
+# RYANSEND_DEV_ADMIN_PASSWORD is set, the admin panel uses it instead of the
+# random password ryansend generates, so a browser can save it.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+mkdir -p "$(dirname "$RYANSEND_CONFIG_FILE")"
+
+if [ ! -f "$RYANSEND_CONFIG_FILE" ]; then
+  cargo run --locked -- init --base-url "$RYANSEND_BASE_URL" --port "$RYANSEND_PORT"
+fi
+
+if [ -n "${RYANSEND_DEV_ADMIN_PASSWORD:-}" ]; then
+  uv run --quiet --script .amp/set-dev-admin-password.py "$RYANSEND_CONFIG_FILE"
+fi
+
+exec cargo run --locked -- start
