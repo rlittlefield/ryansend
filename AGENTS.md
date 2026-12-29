@@ -33,7 +33,9 @@ and clippy artifacts, so run the commands above directly instead of using VMPal.
 `cargo-audit` and `cargo-deny` are not installed; CI runs them. `amp orb services ensure` starts
 the server from `.amp/services.yaml`: files on port 3000 and the admin panel behind the "Admin
 panel" portal. It keeps its throwaway config in gitignored `data/config.yaml`, never the root
-`config.yaml`. The generated admin password is in `amp orb service logs ryansend`.
+`config.yaml`. The admin password is the project secret `RYANSEND_DEV_ADMIN_PASSWORD`, which
+`.amp/start-ryansend` hashes into that config on every start. Without the secret, ryansend's
+generated password is in `amp orb service logs ryansend`.
 
 ## Running and testing locally with VMPal
 

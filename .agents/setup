@@ -56,3 +56,5 @@ step "Fetch crates" cargo fetch --locked
 step "Build binary" cargo build --locked
 step "Build tests" cargo test --locked --no-run
 step "Build clippy artifacts" cargo clippy --locked --all-targets --all-features
+# Caches the Python packages the dev service uses to set the admin password.
+step "Sync dev service script" uv sync --quiet --script .amp/set-dev-admin-password.py
